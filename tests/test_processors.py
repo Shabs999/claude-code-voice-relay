@@ -119,3 +119,23 @@ async def test_spoken_reply_filters_fragmented_filler_and_passes_server_speech()
     server = TTSSpeakFrame("No action is needed.")
     await send(server)
     assert processor.push_frame.call_args.args[0] is server
+
+
+async def test_played_forwards_stop_and_interruption():
+    from unittest.mock import AsyncMock, Mock, call
+
+    from pipecat.frames.frames import InterruptionFrame, TTSStoppedFrame
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from voice_relay.processors import Played
+
+    bridge = Mock()
+    played = Played(bridge)
+    played.push_frame = AsyncMock()
+    played._start_interruption = AsyncMock()
+    frames = [TTSStoppedFrame(context_id="c1"), InterruptionFrame()]
+    for frame in frames:
+        await played.process_frame(frame, FrameDirection.DOWNSTREAM)
+    bridge.speech_completed.assert_called_once_with("c1")
+    bridge.speech_interrupted.assert_called_once_with()
+    assert played.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]

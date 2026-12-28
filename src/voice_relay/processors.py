@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    TTSStoppedFrame,
     UserStartedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -36,6 +37,23 @@ class MuteGate(FrameProcessor):
         await super().process_frame(frame, direction)
         if not (self._microphone.muted and isinstance(frame, InputAudioRawFrame)):
             await self.push_frame(frame, direction)
+
+
+class Played(FrameProcessor):
+    """Report playback completion and barge-ins downstream of the output transport."""
+
+    def __init__(self, bridge) -> None:
+        super().__init__()
+        self._bridge = bridge
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if direction is FrameDirection.DOWNSTREAM:
+            if isinstance(frame, TTSStoppedFrame):
+                self._bridge.speech_completed(frame.context_id)
+            elif isinstance(frame, InterruptionFrame):
+                self._bridge.speech_interrupted()
+        await self.push_frame(frame, direction)
 
 
 class Preamble(FrameProcessor):

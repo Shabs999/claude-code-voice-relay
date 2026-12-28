@@ -159,3 +159,47 @@ async def test_catchup_detach_restores_items():
     await spoken(bridge)
     assert list(bridge._missed) == list(items)
     assert texts(worker) == []
+
+
+async def test_automatic_replay_is_dropped_by_hold():
+    bridge, worker = await voiced("s")
+    await bridge.answer(bridge.sessions["s"], "answer")
+    await spoken(bridge)
+    bridge.tts_requested("c8", texts(worker)[0])
+    bridge.speech_interrupted("c8")
+    worker.frames.clear()
+    await bridge.hold(60)
+    await spoken(bridge)
+    assert bridge._queue == []
+    assert texts(worker) == []
+    assert bridge.held()
+    await bridge.release()
+    bridge.detach(worker)
+
+
+async def test_automatic_replay_queued_while_held_stays_silent():
+    bridge, worker = await voiced("s")
+    await bridge.hold(None)
+    bridge._contexts["c"] = ("auto", 1, False)
+    bridge.speech_interrupted("c")
+    await spoken(bridge)
+    assert texts(worker) == []
+    assert bridge._queue == []
+    bridge.detach(worker)
+
+
+async def test_tapped_replay_during_hold_is_tracked():
+    bridge, worker = await voiced("s")
+    await bridge.hold(None)
+    event = bridge.feed.record_answer(bridge.sessions["s"], "tap")
+    await bridge.replay_feed(event.id)
+    await spoken(bridge)
+    assert texts(worker) == ["tap"]
+    assert len(bridge._announced) == 1
+    bridge.tts_requested("d", texts(worker)[-1])
+    bridge.speech_interrupted("d")
+    await spoken(bridge)
+    assert bridge._queue == []
+    assert texts(worker) == ["tap"]
+    assert bridge.held()
+    bridge.detach(worker)
