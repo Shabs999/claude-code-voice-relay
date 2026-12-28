@@ -28,6 +28,7 @@ from pipecat.utils.context.llm_context_summarization import (
 )
 
 from .engines import DEFAULTS
+from .gate import Event
 from .settings import MODELS, SERVERS, VOICES, Service
 
 GROQ_URL = "https://api.groq.com/openai/v1"
@@ -135,20 +136,29 @@ def llm(service: Service, *, prompt: str, max_tokens: int = MAX_TOKENS) -> LLMSe
             return _compatible(service, common)
 
 
-def watch_speech(tts: TTSService, bridge: Any) -> TTSService:
-    """Hook session TTS requests and interruptions into the bridge.
-    Completion comes from `Played` after the transport.
-    """
+def watch_speech(tts: TTSService, bridge: Any, epoch: int | None = None) -> TTSService:
+    """Hook TTS requests and interruptions of ONE connection into the bridge; playback
+    completion comes from the Tap after the transport."""
+
+    # pipecat registers on_tts_request with sync=False and runs handlers as tasks, so a
+    # handler can run after the request was synthesised and even after the turn's End
+    # frame was pushed (verified on 1.13.0). The bridge needs the request recorded before
+    # pipecat moves on, so the registration is flipped to inline. EventHandler is a plain
+    # dataclass with an is_sync field (pipecat/utils/base_object.py).
+    tts._event_handlers["on_tts_request"].is_sync = True
 
     @tts.event_handler("on_tts_request")
     async def _on_tts_request(service: TTSService, context_id: str, text: str) -> None:
-        bridge.tts_requested(context_id, text)
+        if bridge.live(epoch):
+            bridge.gate.on(Event.TTS_REQUESTED, epoch, context_id)
+            bridge.tts_requested(context_id, text)
 
     interrupted = tts.on_audio_context_interrupted
 
     async def on_audio_context_interrupted(context_id: str) -> None:
         await interrupted(context_id)
-        bridge.speech_interrupted(context_id)
+        if bridge.live(epoch):
+            bridge.speech_interrupted(context_id)
 
     tts.on_audio_context_interrupted = on_audio_context_interrupted  # type: ignore[method-assign]
     return tts

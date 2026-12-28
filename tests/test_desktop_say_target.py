@@ -7,6 +7,7 @@ from pipecat.frames.frames import LLMMessagesAppendFrame
 
 from test_bridge import Call
 from voice_relay import bridge as bridge_module
+from voice_relay import gate as gate_module
 from voice_relay import routes, settings
 from voice_relay.bridge import Bridge
 from voice_relay.processors import Microphone
@@ -24,8 +25,8 @@ class Worker:
 
 @pytest.fixture
 def bridge(monkeypatch) -> Bridge:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(bridge_module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
     result = Bridge(interval=0)
     result.sessions.link("one", "one", "")
     return result

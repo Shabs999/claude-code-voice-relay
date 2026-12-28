@@ -8,17 +8,19 @@ from pipecat.frames.frames import TTSSpeakFrame
 from test_bridge import spoken
 from test_desktop_say_target import Worker
 from voice_relay import bridge as bridge_module
+from voice_relay import gate as gate_module
 from voice_relay import routes, settings
 from voice_relay.bridge import Bridge
 from voice_relay.feed import replay_text
+from voice_relay.gate import Event
 from voice_relay.processors import Microphone
 from voice_relay.sessions import TASK
 
 
 @pytest.fixture
 def bridge(monkeypatch) -> Bridge:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(bridge_module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
     return Bridge(interval=0)
 
 
@@ -51,9 +53,9 @@ async def test_replay_feed(bridge: Bridge) -> None:
     assert bridge.feed.version == version
     assert session.commands.empty()
 
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     assert await bridge.replay_feed(event_id) == "busy"
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     bridge._pending_replay_until = 0.0
 
     await bridge.waiting(session, "approve run")
@@ -86,10 +88,10 @@ async def test_replay_routes(bridge: Bridge, monkeypatch: pytest.MonkeyPatch) ->
 
         worker = Worker()
         bridge.attach(worker)  # type: ignore[arg-type]
-        bridge._quiet.clear()
+        bridge.gate.on(Event.RESPONSE_STARTED)
         busy = await client.post("/desktop/replay", headers=headers, json={"id": event_id})
         assert busy.status_code == 409 and busy.json() == {"error": "busy"}
-        bridge._quiet.set()
+        bridge.gate.on(Event.RESPONSE_ENDED)
 
         version = bridge.feed.version
         ok = await client.post("/desktop/replay", headers=headers, json={"id": event_id})

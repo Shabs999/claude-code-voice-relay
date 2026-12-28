@@ -8,8 +8,10 @@ import pytest
 from fastapi import FastAPI
 
 from voice_relay import bridge as bridge_module
+from voice_relay import gate as gate_module
 from voice_relay import routes
 from voice_relay.bridge import Bridge
+from voice_relay.gate import Event
 from voice_relay.processors import Microphone
 
 
@@ -25,8 +27,8 @@ class Worker:
 
 @pytest.fixture
 def bridge(monkeypatch: pytest.MonkeyPatch) -> Bridge:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(bridge_module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
     result = Bridge(interval=0)
     result.sessions.link("shop", "shop", "")
     result.sessions.link("api", "api", "")
@@ -62,7 +64,7 @@ async def test_live_update_and_options(bridge: Bridge) -> None:
 async def test_duplicates_and_pending_replacement(bridge: Bridge) -> None:
     worker = Worker()
     bridge.attach(worker)  # type: ignore[arg-type]
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     session = bridge.sessions["shop"]
     for text in ("old", "old", "new"):
         assert await bridge.update(session, "milestone", text, None, False) == "spoken"
@@ -73,7 +75,7 @@ async def test_duplicates_and_pending_replacement(bridge: Bridge) -> None:
         "new", "first question", "second question", "finished"
     ]
     assert bridge.state()[0]["queued_updates"] == 4
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await bridge._speaker
     message = content(worker)
     assert "(milestone): old" not in message
@@ -151,7 +153,7 @@ async def test_duplicate_window_and_original_outcome(
 async def test_disconnect_before_quiet_saves_catchup(bridge: Bridge) -> None:
     worker = Worker()
     bridge.attach(worker)  # type: ignore[arg-type]
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.update(bridge.sessions["shop"], "needs-you", "question", None, False)
     await asyncio.sleep(0)
     bridge.detach(worker)  # type: ignore[arg-type]
@@ -197,11 +199,11 @@ async def test_route_validation_clipping_and_state(bridge: Bridge) -> None:
 async def test_updates_wait_until_quiet(bridge: Bridge) -> None:
     worker = Worker()
     bridge.attach(worker)  # type: ignore[arg-type]
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.update(bridge.sessions["shop"], "done", "finished", None, False)
     await asyncio.sleep(0)
     assert not worker.frames
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await bridge._speaker
     assert "finished" in content(worker)
 
@@ -259,7 +261,7 @@ async def test_missed_answers_keep_session_order(bridge: Bridge) -> None:
 async def test_live_answer_supersedes_unspoken_updates(bridge: Bridge) -> None:
     worker = Worker()
     bridge.attach(worker)  # type: ignore[arg-type]
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     session = bridge.sessions["shop"]
     session.asked_at = 1
     for kind, text in (("done", "old done"), ("milestone", "old milestone"),
@@ -270,7 +272,7 @@ async def test_live_answer_supersedes_unspoken_updates(bridge: Bridge) -> None:
     assert session.asked_at is None
     assert [item.kind for item in bridge._queue] == ["needs-you", "answer"]
     assert len(worker.frames) == 1 and not worker.frames[0].run_llm
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await bridge._speaker
     assert len(worker.frames) == 3
     assert worker.frames[2].text == "shop: finished answer"

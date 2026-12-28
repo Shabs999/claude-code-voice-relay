@@ -18,6 +18,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from .gate import event_for
 from .record import FILLER_PATTERN
 
 LONG_CHARS = 300  # a preamble is shorter, a long answer streams after this
@@ -39,16 +40,21 @@ class MuteGate(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
-class Played(FrameProcessor):
-    """Report playback completion and barge-ins downstream of the output transport."""
+class Tap(FrameProcessor):
+    """After the output transport: what the voice really did, in playback order. Feeds the
+    speech gate and replay-once; a connection that is no longer live is heard but ignored."""
 
-    def __init__(self, bridge) -> None:
+    def __init__(self, bridge, epoch: int | None = None) -> None:
         super().__init__()
         self._bridge = bridge
+        self._epoch = epoch
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if direction is FrameDirection.DOWNSTREAM:
+        if direction is FrameDirection.DOWNSTREAM and self._bridge.live(self._epoch):
+            found = event_for(frame)
+            if found is not None:
+                self._bridge.gate.on(found[0], self._epoch, found[1])
             if isinstance(frame, TTSStoppedFrame):
                 self._bridge.speech_completed(frame.context_id)
             elif isinstance(frame, InterruptionFrame):
@@ -159,5 +165,5 @@ class SpokenReply(FrameProcessor):
         if text:
             self._bridge.dispatcher_said(text, cut=cut)
         elif not self._tool and not self._dropped:
-            self._bridge.dispatcher_silent()
+            self._bridge.dispatcher_silent(cut=cut)
         self._parts, self._active = [], False

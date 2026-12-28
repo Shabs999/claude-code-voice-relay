@@ -3,17 +3,34 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    TTSSpeakFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+)
 
-from test_bridge import Call, Worker, voiced
+from test_bridge import Call, Worker, playback, spoken, voiced
 from voice_relay import bridge as module
+from voice_relay import gate as gate_module
 from voice_relay.bridge import FALLBACK, Bridge
+from voice_relay.gate import Event
+
+
+def texts(worker):
+    return [frame.text for frame in worker.frames if isinstance(frame, TTSSpeakFrame)]
 
 
 @pytest.fixture
 def fast_reminder(monkeypatch):
     monkeypatch.setattr(module, "FALLBACK_SECONDS", 0.005)
-    monkeypatch.setattr(module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
 
 
 async def test_forty_progress_lines_stay_silent_and_keep_only_latest(monkeypatch):
@@ -103,7 +120,7 @@ async def test_news_during_quiet_wait_cancels_reminder(fast_reminder, monkeypatc
         entered.set()
         await release.wait()
 
-    monkeypatch.setattr(bridge, "_wait_quiet", quiet)
+    monkeypatch.setattr(bridge.gate, "wait", quiet)
     try:
         bridge.operator_said("run the tests")
         await bridge._send_task(Call(text="run the tests"))
@@ -145,3 +162,87 @@ async def test_open_session_held_task_does_not_arm_reminder(fast_reminder, tmp_p
         assert not any("no update yet" in getattr(f, "text", "") for f in worker.frames)
     finally:
         bridge.detach(worker)
+
+
+@pytest.fixture
+async def connected(monkeypatch):
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0.02)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0.02)
+    bridge, worker = await voiced("s")
+    bridge.operator_pause = 0
+    try:
+        # The old bridge has no gate epoch to bind to playback.
+        yield bridge, worker, bridge.sessions["s"], playback(bridge)
+    finally:
+        bridge.detach(worker)
+
+
+async def test_user_turn_without_bot_reply_does_not_block_forever(connected):
+    bridge, worker, session, send = connected
+    await send(UserStartedSpeakingFrame(), UserStoppedSpeakingFrame())
+    await bridge.answer(session, "A")
+    await asyncio.sleep(0.005)
+    assert texts(worker) == []
+    await asyncio.wait_for(spoken(bridge), 0.5)
+    assert texts(worker) == ["A"]
+
+
+async def assert_blocked(bridge, worker):
+    # Timing out the check must leave the drain alive for the rest of the turn.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(bridge._speaker), 0.1)
+    assert texts(worker) == []
+
+
+async def test_answer_waits_while_dispatcher_reply_plays(connected):
+    bridge, worker, session, send = connected
+    await send(UserStoppedSpeakingFrame(), LLMFullResponseStartFrame(),
+               TTSStartedFrame(context_id="r"), BotStartedSpeakingFrame())
+    await bridge.answer(session, "A")
+    await assert_blocked(bridge, worker)
+    await send(BotStoppedSpeakingFrame(), TTSStoppedFrame(context_id="r"),
+               LLMFullResponseEndFrame())
+    await asyncio.wait_for(spoken(bridge), 0.5)
+    assert texts(worker) == ["A"]
+
+
+async def test_replay_accepted_after_window_without_drain(connected):
+    bridge, worker, session, send = connected
+    await send(UserStartedSpeakingFrame(), UserStoppedSpeakingFrame())
+    event = bridge.feed.record_answer(session, "tap")
+    await asyncio.sleep(0.05)
+    assert await bridge.replay_feed(event.id) is None
+    await spoken(bridge)
+    assert any("tap" in text for text in texts(worker))
+
+
+async def test_transcribed_turn_with_no_reply_does_not_block_replay(connected):
+    bridge, worker, session, send = connected
+    bridge.operator_said("hello")  # Previously kept replay busy through _join.
+    await send(UserStartedSpeakingFrame(), UserStoppedSpeakingFrame())
+    event = bridge.feed.record_answer(session, "tap")
+    await asyncio.sleep(0.05)
+    assert await bridge.replay_feed(event.id) is None
+    await spoken(bridge)
+    assert texts(worker) == ["tap"]
+
+
+async def test_cap_never_trips_while_operator_speaks(connected, monkeypatch):
+    monkeypatch.setattr(gate_module, "CAP_SECONDS", 0.02)
+    bridge, worker, session, send = connected
+    await send(UserStartedSpeakingFrame())
+    await bridge.answer(session, "A")
+    await assert_blocked(bridge, worker)
+    await send(UserStoppedSpeakingFrame())
+    await asyncio.wait_for(spoken(bridge), 0.5)
+    assert texts(worker) == ["A"]
+
+
+async def test_greeting_blocks_project_speech_until_played(connected):
+    bridge, worker, session, _ = connected
+    bridge.gate.on(Event.TTS_REQUESTED, context_id="g")
+    await bridge.answer(session, "A")
+    await assert_blocked(bridge, worker)
+    bridge.gate.on(Event.TTS_STOPPED, context_id="g")
+    await asyncio.wait_for(spoken(bridge), 0.5)
+    assert texts(worker) == ["A"]

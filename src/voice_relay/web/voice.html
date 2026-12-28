@@ -335,10 +335,8 @@ let speed = 1.5, voice = "ash", pause = 4;
 try {
   const savedSpeed = Number(localStorage.getItem("voice-relay.speed"));
   const savedVoice = localStorage.getItem("voice-relay.voice");
-  const savedPause = Number(localStorage.getItem("voice-relay.pause"));
   if (speeds.includes(savedSpeed)) speed = savedSpeed;
   if (voices.includes(savedVoice)) voice = savedVoice;
-  if (pauses.includes(savedPause)) pause = savedPause;
 } catch { /* storage can be disabled */ }
 function renderPrefs() {
   $("speed").textContent = `${speed.toFixed(2).replace(/0$/, "")}×`;
@@ -963,7 +961,7 @@ async function openConnection(replace, reason) {
   });
   client = attempt;
   try {
-    await desktopApi("/desktop/prefs", { speed, voice, pause });
+    await desktopApi("/desktop/prefs", { speed, voice });
     await attempt.connect({ webrtcRequestParams: { endpoint: "/api/offer" } });
     if (client !== attempt) return;
     connected = true; retryStep = 0;
@@ -1331,6 +1329,11 @@ function renderSessions(sessions) {
 async function poll() {
   try {
     const now = await desktopApi("/desktop/state");
+    const serverPause = now.prefs?.pause;
+    if (typeof serverPause === "number" && serverPause !== pause) {
+      pause = serverPause;
+      renderPrefs();
+    }
     if ((serverBoot !== undefined && serverBoot !== now.boot) || now.feed_last < feedLast) {
       feedLast = 0; feedVersion = 0;
       $("log").querySelectorAll("[data-id]").forEach(node => node.remove());
@@ -1617,12 +1620,11 @@ document.addEventListener("visibilitychange", () => {
 for (const id of ["speed", "voice", "pause"]) $(id).addEventListener("click", async () => {
   if (id === "speed") speed = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
   else if (id === "voice") voice = voices[(voices.indexOf(voice) + 1) % voices.length];
-  else pause = pauses[(pauses.indexOf(pause) + 1) % pauses.length];
+  else pause = pauses.find(p => p > pause) ?? pauses[0];
   renderPrefs();
   try {
     localStorage.setItem("voice-relay.speed", String(speed));
     localStorage.setItem("voice-relay.voice", voice);
-    localStorage.setItem("voice-relay.pause", String(pause));
   } catch { /* storage can be disabled */ }
   await desktopApi("/desktop/prefs", { speed, voice, pause }).catch(() => {});
 });

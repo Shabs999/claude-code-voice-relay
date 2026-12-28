@@ -7,24 +7,32 @@ import pytest
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.tts import OpenAITTSService
 from pipecat.utils.frame_queue import FrameQueue
 
-from test_bridge import spoken, voiced
+from test_bridge import playback, spoken, voiced
 from voice_relay import bridge as module
+from voice_relay import gate as gate_module
 from voice_relay.bridge import Speech
+from voice_relay.gate import Event, State
 from voice_relay.services import watch_speech
 
 
 @pytest.fixture(autouse=True)
 def quiet(monkeypatch):
-    monkeypatch.setattr(module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
 
 
 def texts(worker):
@@ -34,9 +42,9 @@ def texts(worker):
 async def test_barge_in_replays_answer_once():
     bridge, worker = await voiced("shop")
     bridge.operator_pause = 0
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.answer(bridge.sessions["shop"], "done")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     text = texts(worker)[0]
     feed_id = bridge.feed.last_id()
@@ -50,7 +58,7 @@ async def test_barge_in_replays_answer_once():
     assert isinstance(item, Speech) and item.kind == "replay" and item.replayed
     assert item.text == text and item.feed_id == feed_id
     worker.frames.clear()
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     assert texts(worker) == [text]
     bridge.detach(worker)
@@ -59,15 +67,15 @@ async def test_barge_in_replays_answer_once():
 async def test_second_barge_in_drops_replay():
     bridge, worker = await voiced("shop")
     bridge.operator_pause = 0
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.answer(bridge.sessions["shop"], "done")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     text = texts(worker)[0]
     bridge.tts_requested("c1", text)
     bridge.speech_interrupted("c1")
     worker.frames.clear()
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     bridge.tts_requested("c2", text)
     bridge.speech_interrupted("c2")
@@ -80,9 +88,9 @@ async def test_second_barge_in_drops_replay():
 
 async def test_speech_completed_clears_context():
     bridge, worker = await voiced("shop")
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.answer(bridge.sessions["shop"], "done")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     text = texts(worker)[0]
     bridge.tts_requested("c1", text)
@@ -117,9 +125,9 @@ async def test_detach_clears_maps():
 async def test_tts_prepared_text_still_matches_announced():
     bridge, worker = await voiced("shop")
     bridge.operator_pause = 0
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.answer(bridge.sessions["shop"], "done")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     text = texts(worker)[0]
     feed_id = bridge.feed.last_id()
@@ -130,7 +138,7 @@ async def test_tts_prepared_text_still_matches_announced():
     assert len(bridge._queue) == 1
     assert bridge._queue[0].replayed
     worker.frames.clear()
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     bridge.tts_requested("c2", text)
     bridge.speech_interrupted("c2")
@@ -143,7 +151,8 @@ async def test_watch_speech_forwards_interruption():
     seen: list[str] = []
     bridge.speech_interrupted = lambda context_id: seen.append(context_id)  # type: ignore[method-assign]
     settings = OpenAITTSService.Settings(model="gpt-4o-mini-tts", voice="alloy")
-    tts = watch_speech(OpenAITTSService(api_key="none", settings=settings), bridge)
+    tts = OpenAITTSService(api_key="none", settings=settings)
+    watch_speech(tts, bridge, bridge.gate.epoch)
     await tts.on_audio_context_interrupted("x")
     assert seen == ["x"]
 
@@ -227,7 +236,7 @@ async def test_unrequested_item_is_replayed_too():
 
 
 def offline_tts(bridge):
-    tts = watch_speech(OpenAITTSService(api_key="offline"), bridge)
+    tts = watch_speech(OpenAITTSService(api_key="offline"), bridge, bridge.gate.epoch)
     queue = FrameQueue()
     tts.get_clock = SystemClock
     tts.push_frame = queue.put
@@ -250,7 +259,7 @@ async def test_replay_is_still_once():
     bridge, worker = await voiced("s")
     bridge._contexts["c"] = ("A", 1, False)
     bridge.speech_interrupted("c")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     assert texts(worker) == ["A"]
     bridge.tts_requested("c9", "A")
@@ -273,9 +282,9 @@ async def test_completed_synthesis_is_not_completed_playback():
     assert queue.qsize() == 1
     assert bridge._contexts == {"c": ("A", 1, False)}
 
-    from voice_relay.processors import Played
+    from voice_relay.processors import Tap
 
-    played = Played(bridge)
+    played = Tap(bridge, bridge.gate.epoch)
     played.push_frame = AsyncMock()
     played._start_interruption = AsyncMock()
     await played.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
@@ -285,7 +294,7 @@ async def test_completed_synthesis_is_not_completed_playback():
 
     bridge, worker = await voiced("s")
     bridge._contexts["c"] = ("A", 1, False)
-    played = Played(bridge)
+    played = Tap(bridge, bridge.gate.epoch)
     played.push_frame = AsyncMock()
     await played.process_frame(TTSStoppedFrame(context_id="c"), FrameDirection.DOWNSTREAM)
     assert bridge._contexts == {}
@@ -299,3 +308,73 @@ async def test_watch_speech_no_longer_wraps_completed():
     assert tts.on_audio_context_completed.__func__ is type(tts).on_audio_context_completed
     await tts.on_audio_context_interrupted("x")
     bridge.speech_interrupted.assert_called_once_with("x")
+
+
+async def test_tts_request_hook_runs_before_dispatch_returns():
+    tts = OpenAITTSService(api_key="offline")
+    bridge = Mock()
+    bridge.live.return_value = True
+    watch_speech(tts, bridge, 1)
+    await tts._call_event_handler("on_tts_request", "ctx1", "hello")
+    bridge.tts_requested.assert_called_once_with("ctx1", "hello")
+    bridge.gate.on.assert_called_once_with(Event.TTS_REQUESTED, 1, "ctx1")
+    assert tts._event_handlers["on_tts_request"].is_sync is True
+
+
+async def test_real_tts_request_reaches_the_gate():
+    bridge, worker = await voiced("s")
+    tts = watch_speech(OpenAITTSService(api_key="offline"), bridge, bridge.gate.epoch)
+    await tts._call_event_handler("on_tts_request", "ctx1", "hello")
+    assert bridge.gate.state is State.DISPATCHER
+    assert bridge.gate._contexts == {"ctx1"}
+    stale = watch_speech(OpenAITTSService(api_key="offline"), bridge, 999)
+    await stale._call_event_handler("on_tts_request", "ctx2", "hello")
+    assert bridge.gate._contexts == {"ctx1"}
+    bridge.detach(worker)
+
+
+async def test_end_to_end_tts_turn_through_a_real_pipeline():
+    from pipecat.tests.utils import run_test
+
+    bridge, worker = await voiced("s")
+    tts = watch_speech(OpenAITTSService(api_key="offline"), bridge, bridge.gate.epoch)
+
+    async def synthesize(text, context_id):
+        yield TTSAudioRawFrame(bytes(3200), 24000, 1, context_id=context_id)
+
+    tts.run_tts = synthesize
+    down, _ = await run_test(tts, frames_to_send=[
+        LLMFullResponseStartFrame(), LLMTextFrame("Hello there."), LLMFullResponseEndFrame(),
+    ])
+    assert [type(frame).__name__ for frame in down] == [
+        "LLMFullResponseStartFrame", "AggregatedTextFrame", "TTSStartedFrame",
+        "TTSAudioRawFrame", "TTSTextFrame", "TTSStoppedFrame", "LLMFullResponseEndFrame",
+    ]
+    assert down[-2].context_id in bridge.gate._contexts
+    bridge.detach(worker)
+
+
+async def test_interrupted_answer_replays_once_after_recovery_turn(monkeypatch):
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0.02)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0.02)
+    bridge, worker = await voiced("s")
+    bridge.operator_pause = 0
+    await bridge.answer(bridge.sessions["s"], "done")
+    await spoken(bridge)
+    bridge.tts_requested("c1", "done")
+    bridge.gate.on(Event.TTS_REQUESTED, context_id="c1")  # Old bridge has no gate.
+    send = playback(bridge)
+    await send(UserStartedSpeakingFrame(), InterruptionFrame())
+    assert [item.text for item in bridge._queue] == ["done"]
+    assert bridge.gate.state is State.OPERATOR
+    await asyncio.sleep(0)
+    assert texts(worker) == ["done"]
+    await send(UserStoppedSpeakingFrame(), LLMFullResponseStartFrame(),
+               TTSStartedFrame(context_id="r"), TTSStoppedFrame(context_id="r"),
+               LLMFullResponseEndFrame())
+    await asyncio.wait_for(spoken(bridge), 0.5)
+    assert texts(worker) == ["done", "done"]
+    bridge.tts_requested("c2", "done")
+    bridge.speech_interrupted("c2")
+    assert bridge._queue == []
+    bridge.detach(worker)

@@ -20,7 +20,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from . import desktop, routes, services, settings, web
 from .bridge import TOOLS, Bridge
-from .processors import Microphone, MuteGate, Played, Preamble, SpokenReply
+from .processors import Microphone, MuteGate, Preamble, SpokenReply, Tap
 
 IDLE_SECONDS = 3600.0  # a Claude Code turn can run for minutes in silence
 POLL_SECONDS = 25.0  # under the 30 s limit of a mod's HTTP call
@@ -33,6 +33,7 @@ PREFS = routes.Prefs()
 async def bot(runner_args: RunnerArguments) -> None:
     """Runs one voice session with the settings saved now. The runner calls it per client."""
     current = settings.load()
+    epoch = BRIDGE.gate.new_epoch()
     if current.tts.provider == "openai":
         current = replace(current, speed=PREFS.speed if PREFS.speed is not None else current.speed,
                           tts=replace(current.tts, voice=PREFS.voice or current.tts.voice))
@@ -54,18 +55,6 @@ async def bot(runner_args: RunnerArguments) -> None:
         user_params=services.turn(),
         assistant_params=services.context(current.llm, window=window),
     )
-    @user.event_handler("on_user_turn_message_added")
-    async def _operator_said(aggregator, message) -> None:
-        BRIDGE.operator_said(message.content)
-
-    @user.event_handler("on_user_turn_started")
-    async def _operator_turn_started(aggregator, strategy) -> None:
-        BRIDGE.operator_started()
-
-    @user.event_handler("on_user_turn_stopped")
-    async def _operator_turn_stopped(aggregator, strategy, message) -> None:
-        BRIDGE.operator_stopped()
-
     pipeline = Pipeline(
         [
             transport.input(),
@@ -75,17 +64,20 @@ async def bot(runner_args: RunnerArguments) -> None:
             llm,
             Preamble(),
             SpokenReply(BRIDGE),
-            services.watch_speech(
-                services.tts(current.tts, speed=current.speed), BRIDGE,
-            ),
+            services.watch_speech(services.tts(current.tts, speed=current.speed), BRIDGE, epoch),
             transport.output(),
-            Played(BRIDGE),
+            Tap(BRIDGE, epoch),
             assistant,
         ]
     )
     worker = PipelineWorker(
         pipeline, idle_timeout_secs=IDLE_SECONDS, params=PipelineParams(enable_metrics=True)
     )
+
+    @user.event_handler("on_user_turn_message_added")
+    async def _operator_said(aggregator, message) -> None:
+        BRIDGE.operator_said(message.content)
+
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
 
@@ -98,7 +90,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     async def _on_client_disconnected(transport: object, client: object) -> None:
         await runner.cancel()
 
-    BRIDGE.attach(worker)
+    BRIDGE.attach(worker, epoch)
     try:
         await runner.run()
     finally:

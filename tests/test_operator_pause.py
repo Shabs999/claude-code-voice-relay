@@ -10,30 +10,63 @@ import pytest
 from fastapi import FastAPI
 from pipecat.frames.frames import TTSSpeakFrame
 
-from test_bridge import Worker, spoken, voiced
-from voice_relay import bridge as module
+from test_bridge import Call, Worker, spoken, voiced
+from voice_relay import gate as gate_module
 from voice_relay import routes, settings
 from voice_relay.bridge import Bridge
+from voice_relay.gate import Event, State
 from voice_relay.processors import Microphone
 
 
 @pytest.fixture(autouse=True)
 def quiet(monkeypatch):
-    monkeypatch.setattr(module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
 
 
 def texts(worker):
     return [frame.text for frame in worker.frames if isinstance(frame, TTSSpeakFrame)]
 
 
+async def test_stale_connection_cannot_open_the_gate():
+    bridge, _old = await voiced("s")
+    stale = bridge.gate.epoch  # Old bridge has no gate.
+    new = Worker()
+    bridge.attach(new)
+    bridge.operator_pause = 0
+    bridge.operator_started()
+    assert bridge.gate.state is State.OPERATOR
+    bridge.operator_stopped(stale)
+    s = bridge.sessions["s"]
+    await bridge.answer(s, "A")
+    await asyncio.sleep(0.02)
+    assert texts(new) == []
+    assert bridge.gate.state is State.OPERATOR
+    bridge.operator_stopped()
+    await spoken(bridge)
+    assert texts(new) == ["A"]
+    bridge.detach(new)
+
+
+async def test_stale_connection_cannot_close_the_gate():
+    bridge, _old = await voiced("s")
+    stale = bridge.gate.epoch  # Old bridge has no gate.
+    new = Worker()
+    bridge.attach(new)
+    assert bridge.gate.state is State.IDLE
+    bridge.operator_started(stale)
+    assert bridge.gate.may_speak()
+    assert bridge.gate.state is State.IDLE
+    bridge.detach(new)
+
+
 async def test_answer_waits_while_operator_speaks():
     bridge, worker = await voiced("shop")
     bridge.operator_pause = 0.05
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     bridge.operator_started()
     assert await bridge.answer(bridge.sessions["shop"], "done")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await asyncio.sleep(0)
     assert texts(worker) == []
     stopped = time.monotonic()
@@ -46,7 +79,7 @@ async def test_answer_waits_while_operator_speaks():
 
 async def test_fresh_bridge_not_delayed_by_pause():
     bridge, worker = await voiced("shop")
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     bridge.operator_pause = 4.0
     before = time.monotonic()
     await bridge.answer(bridge.sessions["shop"], "hi")
@@ -62,7 +95,7 @@ async def test_detach_clears_stuck_operator_speaking():
     bridge.detach(worker)
     second = Worker()
     bridge.attach(second)
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     before = time.monotonic()
     assert await bridge.answer(bridge.sessions["shop"], "after reconnect")
     await spoken(bridge)
@@ -74,7 +107,7 @@ async def test_detach_clears_stuck_operator_speaking():
 async def test_hold_during_operator_pause():
     bridge, worker = await voiced("shop")
     bridge.operator_pause = 0.2
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     bridge.operator_started()
     bridge.operator_stopped()
     task = asyncio.create_task(bridge.answer(bridge.sessions["shop"], "late"))
@@ -135,6 +168,33 @@ async def test_prefs_pause_route(monkeypatch) -> None:
         bridge.operator_pause = 4.0
         assert (await client.post("/desktop/prefs", headers=headers, json=body)).status_code == 204
         assert (await client.get("/desktop/state", headers=headers)).json()["prefs"]["pause"] == 4.0
+
+
+async def test_voice_set_pause_survives_a_reconnect_prefs_post(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "problems", lambda: [])
+    monkeypatch.setattr(settings, "version", lambda: "test")
+    monkeypatch.setattr(settings, "environment", lambda: {})
+    app, bridge, prefs = FastAPI(), Bridge(interval=0), routes.Prefs()
+
+    class Worker:
+        turn_tracking_observer = None
+
+        async def queue_frame(self, frame):
+            pass
+
+    bridge.attach(Worker())
+    bridge.tts_provider = "openai"
+    routes.mount(app, bridge=bridge, microphone=Microphone(), prefs=prefs,
+                 token="test-token", port=7860, poll=0)
+    headers = {"authorization": "Bearer test-token"}
+    body = {"speed": 1.5, "voice": "ash"}
+    await bridge._set_pause(Call(seconds=9))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://localhost:7860") as client:
+        assert (await client.post("/desktop/prefs", headers=headers, json=body)).status_code == 204
+        assert bridge.operator_pause == 9.0
+        state = (await client.get("/desktop/state", headers=headers)).json()
+        assert state["prefs"]["pause"] == 9.0
 
 
 def test_settings_operator_pause() -> None:

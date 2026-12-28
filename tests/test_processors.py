@@ -79,6 +79,39 @@ async def test_spoken_reply_capture() -> None:
     bridge.dispatcher_silent.assert_not_called()
 
 
+async def test_interrupted_empty_reply_records_said_nothing() -> None:
+    from test_bridge import voiced
+
+    bridge, worker = await voiced("s")
+    session = bridge.sessions["s"]
+    bridge.operator_said("hello")
+    bridge.dispatcher_silent(cut=True)
+    assert session.record.lines[-1].text == "(said nothing)"
+    bridge.detach(worker)
+
+
+async def test_spoken_reply_never_touches_the_gate() -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from pipecat.frames.frames import UserStartedSpeakingFrame
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from voice_relay.processors import SpokenReply
+
+    bridge = Mock()
+    bridge.gagged.return_value = False
+    processor = SpokenReply(bridge)
+    processor.push_frame = AsyncMock()
+    processor._start_interruption = AsyncMock()
+    await processor.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+    bridge.dispatcher_silent.assert_called_once_with(cut=False)
+    await processor.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
+    await processor.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    assert bridge.dispatcher_silent.call_args_list[-1] == ((), {"cut": True})
+    bridge.gate.on.assert_not_called()
+
+
 async def test_spoken_reply_filters_fragmented_filler_and_passes_server_speech() -> None:
     from unittest.mock import AsyncMock, Mock
 
@@ -121,21 +154,99 @@ async def test_spoken_reply_filters_fragmented_filler_and_passes_server_speech()
     assert processor.push_frame.call_args.args[0] is server
 
 
-async def test_played_forwards_stop_and_interruption():
+async def test_tap_forwards_playback_completion_and_interruption_to_replay_once():
     from unittest.mock import AsyncMock, Mock, call
 
     from pipecat.frames.frames import InterruptionFrame, TTSStoppedFrame
     from pipecat.processors.frame_processor import FrameDirection
 
-    from voice_relay.processors import Played
+    from voice_relay.processors import Tap
 
     bridge = Mock()
-    played = Played(bridge)
-    played.push_frame = AsyncMock()
-    played._start_interruption = AsyncMock()
+    bridge.live.return_value = True
+    tap = Tap(bridge, 1)
+    tap.push_frame = AsyncMock()
+    tap._start_interruption = AsyncMock()
     frames = [TTSStoppedFrame(context_id="c1"), InterruptionFrame()]
     for frame in frames:
-        await played.process_frame(frame, FrameDirection.DOWNSTREAM)
+        await tap.process_frame(frame, FrameDirection.DOWNSTREAM)
     bridge.speech_completed.assert_called_once_with("c1")
     bridge.speech_interrupted.assert_called_once_with()
-    assert played.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]
+    assert tap.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]
+
+
+async def test_tap_maps_every_frame_and_passes_it_through():
+    from unittest.mock import AsyncMock, Mock, call
+
+    from pipecat.frames.frames import (
+        BotSpeakingFrame,
+        BotStartedSpeakingFrame,
+        BotStoppedSpeakingFrame,
+        InterruptionFrame,
+        TTSAudioRawFrame,
+        TTSStartedFrame,
+        TTSStoppedFrame,
+        UserStartedSpeakingFrame,
+        UserStoppedSpeakingFrame,
+    )
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from voice_relay.gate import Event
+    from voice_relay.processors import Tap
+
+    bridge = Mock()
+    bridge.live.return_value = True
+    tap = Tap(bridge, 1)
+    tap.push_frame = AsyncMock()
+    tap._start_interruption = AsyncMock()
+    frames = [
+        UserStartedSpeakingFrame(), UserStoppedSpeakingFrame(), LLMFullResponseStartFrame(),
+        FunctionCallsStartedFrame(function_calls=[]), TTSStartedFrame(context_id="c"),
+        BotStartedSpeakingFrame(), BotSpeakingFrame(), BotStoppedSpeakingFrame(),
+        TTSStoppedFrame(context_id="c"), LLMFullResponseEndFrame(), InterruptionFrame(),
+        TTSAudioRawFrame(bytes(2), 16000, 1),
+    ]
+    for frame in frames:
+        await tap.process_frame(frame, FrameDirection.DOWNSTREAM)
+    assert bridge.gate.on.call_args_list == [
+        call(Event.OPERATOR_STARTED, 1, None), call(Event.OPERATOR_STOPPED, 1, None),
+        call(Event.RESPONSE_STARTED, 1, None), call(Event.TOOL_CALLED, 1, None),
+        call(Event.TTS_STARTED, 1, "c"), call(Event.BOT_SPEAKING, 1, None),
+        call(Event.BOT_SPEAKING, 1, None), call(Event.BOT_STOPPED, 1, None),
+        call(Event.TTS_STOPPED, 1, "c"), call(Event.RESPONSE_ENDED, 1, None),
+        call(Event.INTERRUPTED, 1, None),
+    ]
+    assert tap.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]
+    bridge.speech_completed.assert_called_once_with("c")
+    bridge.speech_interrupted.assert_called_once_with()
+
+
+async def test_tap_from_a_replaced_connection_is_ignored():
+    from pipecat.frames.frames import BotStartedSpeakingFrame, InterruptionFrame
+
+    from test_bridge import Worker, playback, voiced
+    from voice_relay.gate import State
+
+    bridge, _old = await voiced("s")
+    stale = playback(bridge)
+    new = Worker()
+    bridge.attach(new)
+    bridge._contexts["x"] = ("x", 1, False)
+    await stale(LLMFullResponseStartFrame(), BotStartedSpeakingFrame(), InterruptionFrame())
+    assert bridge.gate.state is State.IDLE
+    assert bridge._contexts == {"x": ("x", 1, False)}
+    assert bridge._queue == []
+    await playback(bridge)(LLMFullResponseStartFrame())
+    assert bridge.gate.state is State.DISPATCHER
+    bridge.detach(new)
+
+
+def test_run_wires_one_epoch_per_connection():
+    from pathlib import Path
+
+    source = (Path(__file__).parents[1] / "src/voice_relay/run.py").read_text()
+    assert "epoch = BRIDGE.gate.new_epoch()" in source
+    assert "Tap(BRIDGE, epoch)" in source
+    assert "BRIDGE, epoch)" in source.split("watch_speech(", 1)[1].split("transport.output()", 1)[0]
+    assert "BRIDGE.attach(worker, epoch)" in source
+    assert "operator_started(" not in source and "operator_stopped(" not in source

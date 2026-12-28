@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from test_bridge import Call
 from test_desktop_say_target import Worker
-from voice_relay import bridge as bridge_module
+from voice_relay import gate as gate_module
 from voice_relay import routes, settings
 from voice_relay.bridge import Bridge
 from voice_relay.feed import detect_options, spoken_part
@@ -18,8 +18,8 @@ from voice_relay.sessions import TASK
 
 @pytest.fixture
 def bridge(monkeypatch) -> Bridge:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(bridge_module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
     return Bridge(interval=0)
 
 
@@ -68,8 +68,8 @@ async def test_feed_routes(bridge, monkeypatch) -> None:
 
 
 async def test_reply_to_task_message(bridge, monkeypatch) -> None:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(bridge_module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
     worker = Worker()
     bridge.attach(worker)  # type: ignore[arg-type]
     session, _ = bridge.sessions.link("s", "shop", "/tmp")
@@ -202,6 +202,16 @@ async def test_answered_changes_return_loaded_event(bridge, monkeypatch) -> None
         })).json()
         assert state["feed_version"] == bridge.feed.version
         assert bridge.feed.after(event_id, state["feed_version"]) == []
+
+
+def test_page_does_not_send_pause_on_connect() -> None:
+    from pathlib import Path
+
+    page = Path("src/voice_relay/web/voice.html").read_text()
+    assert 'desktopApi("/desktop/prefs", { speed, voice })' in page
+    assert page.count('desktopApi("/desktop/prefs", { speed, voice, pause })') == 1
+    assert "now.prefs?.pause" in page
+    assert "voice-relay.pause" not in page
 
 
 def test_page_event_matching_and_markdown(tmp_path) -> None:

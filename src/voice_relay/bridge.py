@@ -19,6 +19,7 @@ from pipecat.services.llm_service import FunctionCallParams, LLMService
 
 from . import settings, terminal
 from .feed import REPLAY_KINDS, Feed, replay_text
+from .gate import Event, SpeechGate
 from .record import Line, filler, task_message
 from .sessions import ABORT, TASK, Session, Sessions, key, mentioned
 
@@ -47,8 +48,6 @@ LINKED = "Claude Code sessions linked now: {names}."
 QUOTE = 'The operator says, through the voice link: "{text}"'
 UPDATE_DEDUPE_SECONDS = 600.0
 DROP_SECONDS = 20.0
-QUIET_SECONDS = 1.5
-REPLY_SECONDS = 4.0  # a message that runs the LLM: its spoken reply starts within this time
 RESUMED = "Claude Code and its last conversation"
 OPENED = "opened a new terminal with {what} in {folder}. It links in a few seconds as {folder}."
 UNTRUSTED = (
@@ -228,15 +227,8 @@ class Bridge:
         self._speaker: asyncio.Task[None] | None = None
         self._update_seen: list[tuple[Update, str]] = []
         self._latest: dict[str, tuple[str, float]] = {}
-        self._asked = 0.0
         self._fallback: asyncio.Task[None] | None = None
-        self._quiet = asyncio.Event()
-        self._quiet.set()
-        self._operator_speaking = False
-        self._operator_stopped_at = float("-inf")
-        self._operator_done = asyncio.Event()
-        self._operator_done.set()
-        self.operator_pause = 4.0
+        self.gate = SpeechGate(on_quiet=self._voice_quiet)
         self._operator_pause_set = False
         self._notices: set[asyncio.Task[bool]] = set()
         self._background: set[asyncio.Task[None]] = set()
@@ -279,9 +271,7 @@ class Bridge:
         if time.monotonic() >= self._hold_until:
             items = self._clear_hold()
             if items:
-                task = asyncio.create_task(self._deliver_catchup(items))
-                self._notices.add(task)
-                task.add_done_callback(self._notices.discard)
+                self._enqueue(Speech("catchup", self._briefing(items), items=items))
             return False
         return True
 
@@ -455,6 +445,7 @@ class Bridge:
         await worker.queue_frame(
             LLMMessagesAppendFrame(messages=[{"role": "user", "content": text}], run_llm=True)
         )
+        self.gate.on(Event.ASKED)
         return True
 
     def tool_called(self) -> None:
@@ -483,12 +474,12 @@ class Bridge:
     def dispatcher_said(self, text: str, cut: bool = False) -> None:
         self._finish_exchange(text, cut)
 
-    def dispatcher_silent(self) -> None:
-        self._finish_exchange("")
+    def dispatcher_silent(self, cut: bool = False) -> None:
+        self._finish_exchange("", cut=cut)
 
     def _finish_exchange(self, text: str, cut: bool = False) -> None:
         operator = any(line.speaker == "Shahab" for line in self._exchange)
-        reply = text + (" (cut)" if cut else "")
+        reply = text + (" (cut)" if cut and text else "")
         if text and not filler(text) and not (self._relay and not operator):
             self._exchange.append(Line(time.time(), "Dispatcher", reply))
         if operator and not self._acted:
@@ -504,14 +495,11 @@ class Bridge:
         llm.register_function(RESUME_UPDATES.name, self._resume_updates)
         llm.register_function(SET_PAUSE.name, self._set_pause)
 
-    def operator_started(self) -> None:
-        self._operator_speaking = True
-        self._operator_done.clear()
+    def operator_started(self, epoch: int | None = None) -> None:
+        self.gate.on(Event.OPERATOR_STARTED, epoch)
 
-    def operator_stopped(self) -> None:
-        self._operator_speaking = False
-        self._operator_stopped_at = time.monotonic()
-        self._operator_done.set()
+    def operator_stopped(self, epoch: int | None = None) -> None:
+        self.gate.on(Event.OPERATOR_STOPPED, epoch)
 
     @staticmethod
     def _replay_once_key(text: str) -> str:
@@ -569,11 +557,9 @@ class Bridge:
             if self._speaker is None or self._speaker.done():
                 self._speaker = asyncio.create_task(self._drain())
 
-    def attach(self, worker: PipelineWorker) -> None:
+    def attach(self, worker: PipelineWorker, epoch: int | None = None) -> None:
         self._worker = worker
-        self._operator_speaking = False
-        self._operator_stopped_at = float("-inf")
-        self._operator_done.set()
+        self.gate.reset(epoch if epoch is not None else self.gate.new_epoch())
         self._announced.clear()
         self._contexts.clear()
         self._linked_said = None
@@ -582,20 +568,6 @@ class Bridge:
         self._fallback = asyncio.create_task(self._remind())
         for session in self.sessions.all():
             session.want_history()
-        tracker = worker.turn_tracking_observer
-        if tracker is None:
-            return
-
-        @tracker.event_handler("on_turn_started")
-        async def _on_turn_started(observer: Any, turn: int) -> None:
-            if self._worker is worker:
-                self._quiet.clear()
-
-        @tracker.event_handler("on_turn_ended")
-        async def _on_turn_ended(observer: Any, turn: int, seconds: float, cut: bool) -> None:
-            if self._worker is worker:
-                self._quiet.set()
-                self._pending_replay_until = 0.0
 
     def detach(self, worker: PipelineWorker) -> None:
         if self._replayed_worker is worker:
@@ -607,10 +579,7 @@ class Bridge:
             self._replayed_at = None
         if self._worker is worker:
             self._worker = None
-            self._quiet.set()
-            self._operator_speaking = False
-            self._operator_stopped_at = float("-inf")
-            self._operator_done.set()
+            self.gate.reset(None)
             self._announced.clear()
             self._contexts.clear()
             if self._fallback is not None:
@@ -623,9 +592,22 @@ class Bridge:
     def voice(self) -> bool:
         return self._worker is not None
 
+    @property
+    def operator_pause(self) -> float:
+        return self.gate.pause
+
+    @operator_pause.setter
+    def operator_pause(self, seconds: float) -> None:
+        self.gate.pause = float(seconds)
+
+    def live(self, epoch: int | None) -> bool:
+        return self.gate.live(epoch)
+
+    def _voice_quiet(self) -> None:
+        self._pending_replay_until = 0.0
+
     def voice_busy(self) -> bool:
-        return (not self._quiet.is_set() or self._join
-                or (self._speaker is not None and not self._speaker.done()))
+        return not self.gate.may_speak() or (self._speaker is not None and not self._speaker.done())
 
     def active(self) -> bool:
         """True while a voice client is connected or a session polls. Drops gone sessions."""
@@ -798,7 +780,7 @@ class Bridge:
 
     async def _drain(self) -> None:
         while self._queue:
-            await self._wait_quiet()
+            await self.gate.wait()
             if self.held():
                 remaining: list[Update | Speech] = []
                 for item in self._queue:
@@ -1157,7 +1139,7 @@ class Bridge:
                 if (asked_at is None or session.reminded
                         or time.monotonic() - asked_at < self.quiet_seconds):
                     continue
-                await self._wait_quiet()
+                await self.gate.wait()
                 if (self.held() or self._worker is None or self.quiet_seconds <= 0
                         or session.asked_at != asked_at or session.reminded
                         or time.monotonic() - asked_at < self.quiet_seconds
@@ -1167,24 +1149,6 @@ class Bridge:
                     name=session.name, task=session.asked_text, minutes=self.quiet_seconds / 60
                 )):
                     session.reminded = True
-
-    async def _wait_quiet(self) -> None:
-        # wait for a lasting pause, after the spoken reply to the last message began:
-        # the operator can be about to speak, and a reply still in the LLM misses this progress
-        while True:
-            await self._quiet.wait()
-            await asyncio.sleep(max(QUIET_SECONDS, self._asked + REPLY_SECONDS - time.monotonic()))
-            if not self._quiet.is_set() or time.monotonic() - self._asked < REPLY_SECONDS:
-                continue
-            if self._operator_speaking:
-                await self._operator_done.wait()
-            remaining = self.operator_pause - (time.monotonic() - self._operator_stopped_at)
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-            if (self._quiet.is_set() and time.monotonic() - self._asked >= REPLY_SECONDS
-                    and not self._operator_speaking
-                    and time.monotonic() - self._operator_stopped_at >= self.operator_pause):
-                break
 
     def _schedule_linked(self) -> None:
         if self._worker is None:

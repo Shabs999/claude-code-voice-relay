@@ -7,12 +7,19 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from pipecat.frames.frames import TTSSpeakFrame
 
-from test_bridge import spoken
+from test_bridge import spoken, voiced
 from voice_relay import bridge as module
+from voice_relay import gate as gate_module
 from voice_relay import routes, settings
 from voice_relay.bridge import Bridge
+from voice_relay.gate import Event
 from voice_relay.processors import Microphone
+
+
+def texts(worker):
+    return [frame.text for frame in worker.frames if isinstance(frame, TTSSpeakFrame)]
 
 
 class Worker:
@@ -27,11 +34,28 @@ class Worker:
 
 @pytest.fixture
 def bridge(monkeypatch):
-    monkeypatch.setattr(module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(module, "REPLY_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
     result = Bridge(interval=0)
     result.sessions.link("one", "one", "")
     return result
+
+
+async def test_new_answer_does_not_overtake_expired_hold_catchup(monkeypatch):
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
+    bridge, worker = await voiced("s")
+    s = bridge.sessions["s"]
+    await bridge.hold(None)
+    await bridge.answer(s, "first")
+    bridge._hold_until = 0
+    await bridge.answer(s, "second")
+    await asyncio.sleep(0)
+    await spoken(bridge)
+    assert texts(worker)[0].startswith("While you were away")
+    assert "first" in texts(worker)[0]
+    assert texts(worker)[1] == "second"
+    bridge.detach(worker)
 
 
 @pytest.mark.parametrize("timer", [False, True])
@@ -74,7 +98,7 @@ async def test_pending_no_worker_and_link_notice(bridge):
     bridge.sessions.link("one", "one", "")
     worker = Worker()
     bridge._worker = worker
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     session = bridge.sessions["one"]
     await bridge.update(session, "milestone", "pending work", None, False)
     await bridge.hold(None)
@@ -164,11 +188,11 @@ async def test_hold_blocks_pending_speaker_and_fallback(bridge, monkeypatch):
     worker = Worker()
     bridge._worker = worker
     session = bridge.sessions["one"]
-    bridge._quiet.clear()
+    bridge.gate.on(Event.RESPONSE_STARTED)
     await bridge.update(session, "done", "pending result", None, False)
     await asyncio.sleep(0)
     await bridge.hold(0)
-    bridge._quiet.set()
+    bridge.gate.on(Event.RESPONSE_ENDED)
     await bridge._speaker
     session.asked_at = module.time.monotonic() - 100
     session.reminded = False

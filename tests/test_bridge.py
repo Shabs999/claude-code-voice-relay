@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from pipecat.frames.frames import TTSSpeakFrame
 
 from voice_relay import bridge as bridge_module
+from voice_relay import gate as gate_module
 from voice_relay import routes, sessions, terminal
 from voice_relay.bridge import LINKED, QUOTE, STOPPED, Bridge
 from voice_relay.processors import Microphone
@@ -53,6 +54,24 @@ async def voiced(*names: str) -> tuple[Bridge, Worker]:
     bridge._linked_said = bridge.linked_line()
     worker.frames.clear()
     return bridge, worker
+
+
+def playback(bridge):
+    from unittest.mock import AsyncMock
+
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from voice_relay.processors import Tap
+
+    tap = Tap(bridge, bridge.gate.epoch)
+    tap.push_frame = AsyncMock()
+    tap._start_interruption = AsyncMock()
+
+    async def send(*frames):
+        for frame in frames:
+            await tap.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    return send
 
 
 async def spoken(bridge):
@@ -161,7 +180,7 @@ async def test_an_answer_leaves_latest_progress_silent() -> None:
 async def test_progress_from_two_sessions_stays_silent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
     bridge, worker = await voiced("shop", "api")
     bridge.progress(bridge.sessions["shop"], "runs make lint")
     bridge.progress(bridge.sessions["api"], "reads the log")
@@ -175,8 +194,8 @@ async def test_progress_from_two_sessions_stays_silent(
 async def test_progress_stays_silent_after_the_reply_to_an_answer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(bridge_module, "QUIET_SECONDS", 0)
-    monkeypatch.setattr(bridge_module, "REPLY_SECONDS", 0.05)
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0.05)
     bridge, worker = await voiced("shop", "api")
     assert await bridge.answer(bridge.sessions["shop"], "done")
     bridge.progress(bridge.sessions["api"], "reads the log")
