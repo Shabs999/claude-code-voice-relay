@@ -23,7 +23,7 @@ def cfg():
     return EmptyUserTurnConfig(interrupted_prompt=SPOKE_OVER)
 
 
-async def playing_answer():
+async def playing_answer(heard: bool = True):
     b, w = await voiced("s")
     ep = b.gate.epoch
     c = cfg()
@@ -31,6 +31,8 @@ async def playing_answer():
     await b.answer(b.sessions["s"], "A")
     await spoken(b)
     b.speech_requested(w.frames[-1].delivery, "c1")
+    if heard:
+        b.audio_began("c1")  # a1: a cut counts against the one replay only once audio was heard
     w.frames.clear()
     return b, w, ep, c
 
@@ -63,6 +65,19 @@ async def test_bargein_over_project_speech_turns_recovery_off_and_the_taps_secon
     b.speech_interrupted(epoch=ep)
     assert c.interrupted_prompt is None
     assert b._queue == [replay]
+    b.detach(w)
+
+
+async def test_unheard_cut_still_turns_recovery_off_and_keeps_the_replay():
+    # GO-L2 x a1: the quiet switch keys off "a project item was cut", not off whether
+    # the cut counted; the unheard item comes back by itself, so the brain stays asleep.
+    b, w, ep, c = await playing_answer(heard=False)
+    b.operator_started(ep)
+    b.speech_interrupted("c1", ep)
+    b.speech_interrupted(epoch=ep)
+    assert c.interrupted_prompt is None
+    replay, = b._queue
+    assert replay.text == "A" and not replay.replayed and replay.unheard_cuts == 1
     b.detach(w)
 
 
