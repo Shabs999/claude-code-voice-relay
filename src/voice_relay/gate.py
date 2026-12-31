@@ -95,6 +95,7 @@ class SpeechGate:
         self.state = State.IDLE
         self._talking = False
         self._open_responses = 0
+        self._reopened = False
         self._tool_seen = False
         self._contexts: set[str] = set()
         self._stopped: deque[str] = deque(maxlen=32)  # ignore late requests for finished contexts
@@ -118,6 +119,7 @@ class SpeechGate:
         self.epoch = epoch
         self._talking = False
         self._open_responses = 0
+        self._reopened = False
         self._tool_seen = False
         self._contexts.clear()
         self._stopped.clear()
@@ -135,6 +137,13 @@ class SpeechGate:
         now = time.monotonic()
         self._tick(now)
         self._last_activity = now
+        if self._open_responses == 0 and not self._talking:
+            self._open_responses = 1
+            self._reopened = True
+            if self.state is not State.DISPATCHER:
+                self._enter(State.DISPATCHER, now)
+            self._changed.set()
+            logger.debug("LLM text with no response counted: re-opened")
         return True
 
     def on(self, event: Event, epoch: int | None = None, context_id: str | None = None) -> bool:
@@ -157,8 +166,12 @@ class SpeechGate:
                 if self.state in (State.IDLE, State.SETTLING, State.REPLY_WINDOW):
                     self._enter(State.REPLY_WINDOW, now)
             case Event.RESPONSE_STARTED:
-                self._open_responses += 1
+                if self._reopened:
+                    self._reopened = False
+                else:
+                    self._open_responses += 1
             case Event.RESPONSE_ENDED:
+                self._reopened = False
                 self._open_responses = max(0, self._open_responses - 1)
                 tool, self._tool_seen = self._tool_seen, False
                 if not self._pending():
@@ -178,6 +191,7 @@ class SpeechGate:
                 if not self._talking and self.state is not State.DISPATCHER:
                     self._enter(State.DISPATCHER, now)
             case Event.INTERRUPTED:
+                self._reopened = False
                 self._open_responses, self._tool_seen = 0, False
                 self._stopped.extend(self._contexts)
                 self._contexts.clear()
@@ -257,6 +271,7 @@ class SpeechGate:
                         "and {} audio context(s); releasing",
                         CAP_SECONDS, self._open_responses, len(self._contexts),
                     )
+                    self._reopened = False
                     self._open_responses, self._tool_seen = 0, False
                     self._contexts.clear()
                     self._enter(State.IDLE, deadline)

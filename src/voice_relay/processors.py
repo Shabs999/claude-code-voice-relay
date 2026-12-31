@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from loguru import logger
 from pipecat.frames.frames import (
@@ -14,6 +15,8 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMTextFrame,
     LLMThoughtTextFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
     TTSStoppedFrame,
     UserStartedSpeakingFrame,
 )
@@ -41,26 +44,48 @@ class MuteGate(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
-class Tap(FrameProcessor):
-    """After the output transport: what the voice really did, in playback order. Feeds the
-    speech gate and replay-once; a connection that is no longer live is heard but ignored."""
+@dataclass
+class ProjectSpeakFrame(TTSSpeakFrame):
+    delivery: int = 0
+
+
+class Synth(FrameProcessor):
+    """Count serialized PCM audio before the transport, attributed by the next stop."""
 
     def __init__(self, bridge, epoch: int | None = None) -> None:
         super().__init__()
         self._bridge = bridge
         self._epoch = epoch
+        self._seconds = 0.0
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if direction is FrameDirection.DOWNSTREAM and self._bridge.live(self._epoch):
-            found = event_for(frame)
-            if found is not None:
-                self._bridge.gate.on(found[0], self._epoch, found[1])
-            if isinstance(frame, TTSStoppedFrame):
-                self._bridge.speech_completed(frame.context_id)
-            elif isinstance(frame, InterruptionFrame):
-                self._bridge.speech_interrupted()
+        if direction is FrameDirection.DOWNSTREAM:
+            if isinstance(frame, TTSAudioRawFrame):
+                self._seconds += len(frame.audio) / (2 * frame.num_channels * frame.sample_rate)
+            if self._bridge.live(self._epoch):
+                self._observe(frame)
+            if isinstance(frame, (InterruptionFrame, TTSStoppedFrame)):
+                self._seconds = 0.0
         await self.push_frame(frame, direction)
+
+    def _observe(self, frame: Frame) -> None:
+        if isinstance(frame, TTSStoppedFrame):
+            self._bridge.audio_produced(frame.context_id, self._seconds)
+
+
+class Tap(Synth):
+    """After re-chunking, only successful writes arrive. Audio has no context ID."""
+
+    def _observe(self, frame: Frame) -> None:
+        found = event_for(frame)
+        if found is not None:
+            self._bridge.gate.on(found[0], self._epoch, found[1])
+        if isinstance(frame, TTSStoppedFrame):
+            self._bridge.audio_written(frame.context_id, self._seconds)
+            self._bridge.speech_completed(frame.context_id)
+        elif isinstance(frame, InterruptionFrame):
+            self._bridge.speech_interrupted()
 
 
 class Preamble(FrameProcessor):
@@ -71,6 +96,7 @@ class Preamble(FrameProcessor):
         super().__init__()
         self._bridge = bridge
         self._epoch = epoch
+        self._in_response = False
         self._held: list[LLMTextFrame] = []
         self._chars = 0
         self._holding = False
@@ -78,12 +104,14 @@ class Preamble(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-        if (self._bridge is not None and direction is FrameDirection.DOWNSTREAM
+        if (self._in_response and self._bridge is not None
+                and direction is FrameDirection.DOWNSTREAM
                 and isinstance(frame, (LLMTextFrame, LLMThoughtTextFrame))):
             self._bridge.gate.activity(self._epoch)
         if direction is not FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
+            self._in_response = True
             self._held, self._chars, self._holding = [], 0, True
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMTextFrame) and self._holding:
@@ -95,9 +123,11 @@ class Preamble(FrameProcessor):
             self._tool = True
             await self.push_frame(frame, direction)
         elif isinstance(frame, InterruptionFrame):
+            self._in_response = False
             self._reset()
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseEndFrame):
+            self._in_response = False
             if self._tool:
                 self._reset()
             await self._release()
@@ -117,9 +147,10 @@ class Preamble(FrameProcessor):
 class SpokenReply(FrameProcessor):
     """Filters filler sentences and records replies immediately before synthesis."""
 
-    def __init__(self, bridge) -> None:
+    def __init__(self, bridge, epoch: int | None = None) -> None:
         super().__init__()
         self._bridge = bridge
+        self._epoch = epoch
         self._dropped = False
         self._pending = ""
         self._parts: list[str] = []
@@ -129,7 +160,7 @@ class SpokenReply(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if direction is FrameDirection.DOWNSTREAM:
-            if isinstance(frame, LLMTextFrame) and self._bridge.gagged():
+            if isinstance(frame, LLMTextFrame) and self._gagged():
                 if not self._dropped:
                     logger.debug("Dropped gagged Dispatcher response")
                     self._dropped = True
@@ -144,7 +175,8 @@ class SpokenReply(FrameProcessor):
                 return
             elif isinstance(frame, FunctionCallsStartedFrame):
                 self._tool = True
-                self._bridge.tool_called()
+                if self._bridge.live(self._epoch):
+                    self._bridge.tool_called()
             elif isinstance(frame, (InterruptionFrame, UserStartedSpeakingFrame)):
                 self._pending = ""
                 self._finish(cut=True)
@@ -153,6 +185,9 @@ class SpokenReply(FrameProcessor):
                 self._finish()
         await self.push_frame(frame, direction)
 
+    def _gagged(self) -> bool:
+        return self._bridge.live(self._epoch) and self._bridge.gagged()
+
     async def _flush_sentences(self, final: bool = False) -> None:
         while self._pending:
             boundary = re.search(r"[.?!]\s+", self._pending)
@@ -160,7 +195,7 @@ class SpokenReply(FrameProcessor):
                 return
             end = boundary.end() if boundary else len(self._pending)
             sentence, self._pending = self._pending[:end], self._pending[end:]
-            if not self._bridge.gagged() and not FILLER_PATTERN.fullmatch(sentence.strip()):
+            if not self._gagged() and not FILLER_PATTERN.fullmatch(sentence.strip()):
                 self._parts.append(sentence)
                 await self.push_frame(LLMTextFrame(sentence))
 
@@ -168,8 +203,10 @@ class SpokenReply(FrameProcessor):
         if not self._active:
             return
         text = "".join(self._parts).strip()
+        self._parts, self._active = [], False
+        if not self._bridge.live(self._epoch):
+            return
         if text:
             self._bridge.dispatcher_said(text, cut=cut)
         elif not self._tool and not self._dropped:
             self._bridge.dispatcher_silent(cut=cut)
-        self._parts, self._active = [], False

@@ -287,6 +287,7 @@ async def test_missed_updates_replay_once_after_greeting(monkeypatch: pytest.Mon
     assert not await bridge.answer(session, "finished")
     assert not await bridge.answer(session, "finished")
     bridge.progress(session, "old progress")
+    clock[0] += 1
     bridge.progress(session, "still working")
     assert not await bridge.waiting(session, "approve command")
     await bridge.typed(session, "context only")
@@ -310,6 +311,7 @@ async def test_missed_updates_replay_once_after_greeting(monkeypatch: pytest.Mon
     stamp = bridge_module.time.strftime("%-I:%M %p", bridge_module.time.localtime(1700000000))
     assert f"{stamp}, shop: finished" in text
     assert not bridge._missed
+    await confirm(bridge, worker, "c")
     clock[0] += 10
     bridge.detach(worker)  # type: ignore[arg-type]
     assert not bridge._missed
@@ -331,28 +333,6 @@ async def test_missed_updates_have_count_and_replay_age_limits(
     bridge.attach(worker)  # type: ignore[arg-type]
     await bridge.replay()
     assert not worker.frames and not bridge._missed
-
-
-@pytest.mark.parametrize("seconds, retained", [(1, False), (10, False)])
-async def test_replay_consumed_even_on_quick_reconnect(
-    seconds: int, retained: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = [1000.0]
-    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: clock[0])
-    bridge = Bridge(interval=0)
-    bridge._remember("waiting", "shop", "approve command")
-    worker = Worker()
-    bridge.attach(worker)
-    await bridge.replay()
-    clock[0] += seconds
-    bridge.detach(worker)
-    assert bool(bridge._missed) is retained
-    second = Worker()
-    bridge.attach(second)
-    await bridge.replay()
-    assert bool(second.frames) is retained
-    if retained:
-        assert second.frames[0].text == worker.frames[0].text
 
 
 @pytest.mark.parametrize("connected", [True, False])
@@ -635,6 +615,7 @@ async def test_answer_catchup_once_across_workers() -> None:
     bridge.attach(first)
     await bridge.replay()
     assert len(first.frames) == 1
+    await confirm(bridge, first, "c")
     bridge.detach(first)
     second = Worker()
     bridge.attach(second)
@@ -658,6 +639,7 @@ async def test_hold_catchup_restored_when_connection_drops_before_it_played() ->
     second = Worker()
     bridge.attach(second)
     await bridge.replay()
+    await spoken(bridge)
     assert len(second.frames) == 1 and "Finished" in second.frames[0].text
     bridge.detach(second)
 
@@ -672,8 +654,7 @@ async def test_hold_catchup_consumed_once_the_tap_confirms_playback() -> None:
     await spoken(bridge)
     assert len(first.frames) == 1
     assert not bridge._missed
-    bridge.tts_requested("c", first.frames[0].text)
-    bridge.speech_completed("c")
+    await confirm(bridge, first, "c")
     bridge.detach(first)
     assert not bridge._missed
     second = Worker()
@@ -690,9 +671,9 @@ async def test_replay_failed_say_keeps_items(monkeypatch) -> None:
     bridge._remember("answer", "shop", "Finished.")
     say = bridge.say
 
-    async def disconnected(text):
+    async def disconnected(text, **kwargs):
         bridge.detach(worker)
-        return await say(text)
+        return await say(text, **kwargs)
 
     monkeypatch.setattr(bridge, "say", disconnected)
     await bridge.replay()
@@ -812,3 +793,164 @@ async def test_self_unlink_shared_and_offline(tmp_path, monkeypatch) -> None:
         assert response.status_code == 404
     for task in list(bridge._drops.values()):
         task.cancel()
+
+
+async def confirm(bridge, worker, ctx, *, frame=None, produced=0.5, written=None):
+    from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
+
+    from voice_relay.processors import ProjectSpeakFrame
+
+    if frame is None:
+        frame = next(f for f in reversed(worker.frames) if isinstance(f, ProjectSpeakFrame))
+    bridge.speech_requested(frame.delivery, ctx)
+    bridge.audio_produced(ctx, produced)
+    send = playback(bridge)
+    seconds = produced if written is None else written
+    if seconds:
+        await send(TTSAudioRawFrame(bytes(int(32000 * seconds)), 16000, 1))
+    await send(TTSStoppedFrame(context_id=ctx))
+
+
+async def reconnect(b):
+    worker = Worker()
+    b.attach(worker)
+    await b.replay()
+    await spoken(b)
+    return worker
+
+
+async def test_old_page_detach_keeps_items_the_new_page_recovered(monkeypatch):
+    b, w = await voiced("s")
+    clock = [0]
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: clock[0])
+    b._remember("answer", "s", "prior")
+    await b.update(b.sessions["s"], "needs-you", "approve", None, False)
+    await spoken(b)
+    clock[0] = 1
+    await b.replay()
+    await spoken(b)
+    clock[0] = 10
+    n = Worker()
+    b.attach(n)
+    b.detach(w)
+    await b.replay()
+    await spoken(b)
+    assert any("approve" in f.text for f in n.frames)
+    assert not b._missed
+
+
+async def test_unheard_reconnect_briefing_survives_a_second_reload():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    b.detach(w)
+    n = await reconnect(b)
+    b.speech_requested(n.frames[-1].delivery, "c")
+    b.detach(n)
+    second = await reconnect(b)
+    assert len(second.frames) == 1 and "A" in second.frames[0].text
+    assert not b._missed
+
+
+async def test_confirmed_hold_briefing_does_not_repeat():
+    b, w = await voiced("s")
+    for cycle in range(3):
+        await b.hold(None)
+        await b.answer(b.sessions["s"], "A")
+        await b.release()
+        b.detach(w)
+        await spoken(b)
+        w = Worker()
+        b.attach(w)
+        await b.hold(None)
+        await b.release()
+        await spoken(b)
+        await confirm(b, w, str(cycle))
+        b.detach(w)
+        assert not b._missed
+        w = Worker()
+        b.attach(w)
+
+
+async def test_reconnect_briefing_waits_for_the_gate(monkeypatch):
+    from voice_relay.gate import Event
+
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0)
+    b, n = await voiced("s")
+    b.operator_pause = 0
+    b._remember("answer", "s", "A")
+    b.gate.on(Event.OPERATOR_STARTED)
+    await b.replay()
+    await asyncio.sleep(0)
+    assert not n.frames
+    b.gate.on(Event.OPERATOR_STOPPED)
+    await spoken(b)
+    assert "A" in n.frames[0].text
+
+
+async def restore_under_hold(monkeypatch, kind, text):
+    b, w = await voiced("s")
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: 20)
+    await b.hold(None)
+    b._remember(kind, "s", text, at=10)
+    await b.release()
+    await spoken(b)
+    await b.hold(None)
+    await b.answer(b.sessions["s"], "new")
+    b.detach(w)
+    return b._missed
+
+
+async def test_restored_catchup_items_honour_newer_answers(monkeypatch):
+    missed = await restore_under_hold(monkeypatch, "answer", "old")
+    assert [i[3] for i in missed] == ["new"]
+
+
+async def test_restored_approval_does_not_outlive_its_answer(monkeypatch):
+    missed = await restore_under_hold(monkeypatch, "waiting", "approve")
+    assert [i[1] for i in missed] == ["answer"]
+
+
+async def test_full_catchup_evicts_the_oldest_not_the_newest(monkeypatch):
+    b, w = await voiced("s")
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: 500)
+    await b.hold(None)
+    b._remember("update-needs-you", "s", "0", at=0)
+    await b.release()
+    await spoken(b)
+    for i in range(1, 501):
+        b._remember("update-needs-you", "s", str(i), at=i)
+    b.detach(w)
+    assert b._missed[-1][3] == "500" and len(b._missed) == 500
+    assert all(i[3] != "0" for i in b._missed)
+
+
+def test_dedupe_is_per_kind():
+    b = Bridge(interval=0)
+    # Equal timestamps isolate deduplication from newer-answer supersession.
+    at = bridge_module.time.monotonic()
+    b._remember("progress", "s", "Ready", at=at)
+    b._remember("answer", "s", "Ready", at=at)
+    assert [i[1] for i in b._missed] == ["progress", "answer"]
+
+
+async def test_reconnect_briefing_consumed_once_confirmed():
+    b, w = await voiced("s")
+    b._remember("waiting", "s", "approve command")
+    await b.replay()
+    await spoken(b)
+    await confirm(b, w, "c")
+    b.detach(w)
+    assert not b._missed and not b._ledger
+    assert not (await reconnect(b)).frames
+
+
+async def test_reconnect_briefing_retained_when_unconfirmed():
+    b, w = await voiced("s")
+    b._remember("waiting", "s", "approve command")
+    await b.replay()
+    await spoken(b)
+    b.detach(w)
+    assert len(b._missed) == 1
+    second = await reconnect(b)
+    assert second.frames[0].text == w.frames[0].text

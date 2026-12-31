@@ -93,7 +93,8 @@ async def test_full_hold_one_briefing(bridge, monkeypatch, timer):
     assert len(worker.frames) == 1
 
 
-async def test_pending_no_worker_and_link_notice(bridge):
+async def test_pending_no_worker_and_link_notice(bridge, monkeypatch):
+    monkeypatch.setattr(gate_module, "SETTLE_SECONDS", 0)
     bridge = Bridge(interval=0, linked_delay=0)
     bridge.sessions.link("one", "one", "")
     worker = Worker()
@@ -111,9 +112,13 @@ async def test_pending_no_worker_and_link_notice(bridge):
     assert len(bridge._missed) == 1
     bridge._worker = worker
     await bridge.replay()
+    await asyncio.sleep(0)
+    assert len(worker.frames) == 1  # the briefing waits while the Dispatcher's response is open
+    assert any(item.kind == "catchup" for item in bridge._queue)
+    bridge.gate.on(Event.RESPONSE_ENDED)
+    await spoken(bridge)
     assert len(worker.frames) == 2
     assert "pending work" in worker.frames[1].text
-    bridge._speaker.cancel()
 
 
 @pytest.mark.parametrize("minutes", [-1, 0.5, 721, "x", True, float("nan"), float("inf")])

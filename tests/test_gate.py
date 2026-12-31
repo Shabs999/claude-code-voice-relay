@@ -331,7 +331,12 @@ def test_random_sequences_never_stick(clock):
         g = gate()
         for _ in range(40):
             clock[0] += rng.uniform(0, 3)
-            g.on(rng.choice(list(Event)), rng.choice((1, 2, None)), rng.choice("abc"))
+            event = rng.choice([*Event, None])
+            epoch = rng.choice((1, 2, None))
+            if event is None:
+                g.activity(epoch)
+            else:
+                g.on(event, epoch, rng.choice("abc"))
             assert g._open_responses >= 0
         clock[0] += (gate_module.OPERATOR_CAP_SECONDS + gate_module.CAP_SECONDS
                      + gate_module.REPLY_SECONDS + gate_module.SETTLE_SECONDS + 4 + 1)
@@ -359,3 +364,40 @@ def test_stale_text_activity_does_not_extend_the_cap(clock):
     assert g.activity(99) is False
     clock[0] += 2
     assert g.may_speak()
+
+
+def test_pipecat_output_rechunks_without_context_and_flushes_before_stop():
+    sender = BaseOutputTransport.MediaSender
+    chunks = getsource(sender.handle_audio_frame)
+    assert "cls(audio, sample_rate=" in chunks and "context_id" not in chunks
+    stop = getsource(sender.handle_tts_stopped)
+    assert stop.index("_enqueue_flushed_audio_buffer") < stop.index("_audio_queue.put(frame)")
+    assert "if push_downstream:" in getsource(sender._audio_task_handler)
+
+
+def test_text_after_cap_release_recloses_even_with_a_context_pending(clock):
+    g = gate()
+    g.on(Event.RESPONSE_STARTED)
+    clock[0] = 20.1
+    g.on(Event.TTS_REQUESTED, context_id="p")
+    clock[0] = 21
+    g.activity(1)
+    count = g._open_responses
+    clock[0] = 22
+    g.on(Event.TTS_STOPPED, context_id="p")
+    clock[0] = 23.6
+    assert not g.may_speak() and g.state is State.DISPATCHER and count == 1
+    g.on(Event.RESPONSE_ENDED)
+    assert g.state is State.SETTLING
+
+
+def test_text_before_the_start_reaches_the_tap_counts_once(clock):
+    g = gate()
+    g.on(Event.INTERRUPTED)
+    assert g.state is State.SETTLING
+    g.activity(1)
+    assert g.state is State.DISPATCHER and g._open_responses == 1
+    g.on(Event.RESPONSE_STARTED)
+    assert g._open_responses == 1
+    g.on(Event.RESPONSE_ENDED)
+    assert g.state is State.SETTLING

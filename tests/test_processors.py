@@ -9,7 +9,6 @@ from pipecat.frames.frames import (
 )
 from pipecat.tests.utils import run_test
 
-from voice_relay.bridge import Tracked
 from voice_relay.processors import Preamble
 
 CALL = FunctionCallFromLLM(function_name="send_task", tool_call_id="1", arguments={}, context=None)
@@ -171,6 +170,7 @@ async def test_tap_forwards_playback_completion_and_interruption_to_replay_once(
     frames = [TTSStoppedFrame(context_id="c1"), InterruptionFrame()]
     for frame in frames:
         await tap.process_frame(frame, FrameDirection.DOWNSTREAM)
+    bridge.audio_written.assert_called_once_with("c1", 0.0)
     bridge.speech_completed.assert_called_once_with("c1")
     bridge.speech_interrupted.assert_called_once_with()
     assert tap.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]
@@ -232,10 +232,13 @@ async def test_tap_from_a_replaced_connection_is_ignored():
     stale = playback(bridge)
     new = Worker()
     bridge.attach(new)
-    bridge._contexts["x"] = Tracked("x", "x", 1, False, restore=None)
+    from voice_relay.bridge import Speech
+
+    await bridge.deliver(Speech("answer", "x", feed_id=1))
+    bridge.speech_requested(new.frames[-1].delivery, "x")
     await stale(LLMFullResponseStartFrame(), BotStartedSpeakingFrame(), InterruptionFrame())
     assert bridge.gate.state is State.IDLE
-    assert bridge._contexts == {"x": Tracked("x", "x", 1, False, restore=None)}
+    assert [d.context_id for d in bridge._ledger.values()] == ["x"]
     assert bridge._queue == []
     await playback(bridge)(LLMFullResponseStartFrame())
     assert bridge.gate.state is State.DISPATCHER
@@ -248,6 +251,11 @@ def test_run_wires_one_epoch_per_connection():
     source = (Path(__file__).parents[1] / "src/voice_relay/run.py").read_text()
     assert "epoch = BRIDGE.gate.new_epoch()" in source
     assert "Tap(BRIDGE, epoch)" in source
+    assert "BRIDGE.register(llm, epoch)" in source
+    assert "SpokenReply(BRIDGE, epoch)" in source
+    assert "Synth(BRIDGE, epoch)" in source.split("watch_speech(", 1)[1].split(
+        "transport.output()", 1
+    )[0]
     assert "BRIDGE, epoch)" in source.split("watch_speech(", 1)[1].split("transport.output()", 1)[0]
     assert "BRIDGE.attach(worker, epoch)" in source
     assert "operator_started(" not in source and "operator_stopped(" not in source
@@ -277,3 +285,92 @@ async def test_preamble_reports_streamed_text_to_the_gate():
     down, _ = await run_test(Preamble(bridge, bridge.gate.epoch), frames_to_send=frames)
     assert calls == [bridge.gate.epoch] * 2
     assert [frame for frame in down if isinstance(frame, LLMTextFrame)] == frames[1:3]
+
+
+def test_run_never_disconnects_a_page():
+    from pathlib import Path
+
+    source = (Path(__file__).parents[1] / "src/voice_relay/run.py").read_text()
+    before = source.split("await runner.run()", 1)[0]
+    assert "disconnect(" not in before
+    assert "cancel()" not in before.split("on_client_disconnected", 1)[0]
+    assert "Reload this page to take it over" in source
+    assert "BRIDGE.register(llm, epoch)" in source
+    assert "SpokenReply(BRIDGE, epoch)" in source
+    assert "Synth(BRIDGE, epoch)" in source
+
+
+async def test_spoken_reply_from_a_page_that_is_not_live_records_nothing():
+    from test_bridge import voiced
+    from voice_relay.processors import SpokenReply
+
+    b, _ = await voiced("s")
+    processor = SpokenReply(b, 999)
+    b.operator_said("Pending live turn")
+    before = list(b._exchange)
+    down, _ = await run_test(processor, frames_to_send=[
+        LLMFullResponseStartFrame(), LLMTextFrame("Other page."), LLMFullResponseEndFrame(),
+    ])
+    assert list(b._exchange) == before
+    assert [f.text for f in down if isinstance(f, LLMTextFrame)] == ["Other page."]
+
+
+async def test_stale_token_after_a_barge_in_does_not_reopen():
+    from unittest.mock import AsyncMock
+
+    from pipecat.frames.frames import InterruptionFrame
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from test_bridge import voiced
+
+    b, _ = await voiced("s")
+    calls = []
+    b.gate.activity = calls.append
+    p = Preamble(b, b.gate.epoch)
+    p.push_frame = AsyncMock()
+    p._start_interruption = AsyncMock()
+    for f in (LLMFullResponseStartFrame(), LLMTextFrame("a"), InterruptionFrame(),
+              LLMTextFrame("stale")):
+        await p.process_frame(f, FrameDirection.DOWNSTREAM)
+    assert calls == [b.gate.epoch]
+
+
+async def test_written_seconds_are_attributed_to_the_next_stop():
+    from unittest.mock import Mock, call
+
+    from pipecat.frames.frames import InterruptionFrame, TTSAudioRawFrame, TTSStoppedFrame
+
+    from test_bridge import playback, voiced
+
+    b, _ = await voiced("s")
+    b.audio_written = Mock()
+    await playback(b)(
+        TTSAudioRawFrame(bytes(6400), 16000, 1),
+        TTSAudioRawFrame(bytes(28800), 24000, 2),
+        TTSStoppedFrame(context_id="x"),
+        TTSAudioRawFrame(bytes(6400), 16000, 1),
+        InterruptionFrame(),
+        TTSAudioRawFrame(bytes(3200), 16000, 1),
+        TTSStoppedFrame(context_id="y"),
+    )
+    assert b.audio_written.call_args_list == [call("x", 0.5), call("y", 0.1)]
+
+
+async def test_synth_sums_produced_seconds_per_context():
+    from unittest.mock import Mock
+
+    from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
+
+    from test_bridge import voiced
+    from voice_relay.processors import Synth
+
+    b, _ = await voiced("s")
+    b.audio_produced = Mock()
+    frames = [
+        TTSAudioRawFrame(bytes(16000), 16000, 1),
+        TTSAudioRawFrame(bytes(24000), 24000, 1),
+        TTSStoppedFrame(context_id="x"),
+    ]
+    down, _ = await run_test(Synth(b, b.gate.epoch), frames_to_send=frames)
+    assert down == frames
+    b.audio_produced.assert_called_once_with("x", 1.0)

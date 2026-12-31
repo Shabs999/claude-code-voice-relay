@@ -206,8 +206,9 @@ def test_settings_operator_pause() -> None:
 
 
 async def test_older_connection_finishing_setup_late_does_not_take_over():
-    b, _ = await voiced("s")
+    b, w0 = await voiced("s")
     g = b.gate
+    e0 = g.epoch
     i, j = g.new_epoch(), g.new_epoch()
     wj, wi = Worker(), Worker()
     b.attach(wj, j)
@@ -219,10 +220,15 @@ async def test_older_connection_finishing_setup_late_does_not_take_over():
     assert g.on(Event.OPERATOR_STARTED, j) is True
     assert g.on(Event.OPERATOR_STARTED, i) is False
     assert accepted is False
-    b.detach(wi)
-    assert b._worker is wj and g.epoch == j
     b.detach(wj)
-    assert b._worker is None
+    await b.drain_background()
+    assert b._worker is wi and g.epoch == i and g.state is State.IDLE
+    assert g.on(Event.OPERATOR_STARTED, i) is True
+    b.detach(wi)
+    await b.drain_background()
+    assert b._worker is w0 and g.epoch == e0
+    b.detach(w0)
+    assert b._worker is None and g.epoch is None
 
 
 async def test_transcript_without_vad_opens_a_reply_window(monkeypatch):
@@ -242,3 +248,44 @@ async def test_transcript_from_a_stale_connection_is_ignored():
     state = bridge.gate.state
     assert bridge.operator_heard("x", 999) is False
     assert bridge._exchange == before and bridge.gate.state is state
+
+
+async def test_tools_from_a_page_that_is_not_live_are_refused():
+    b = Bridge(interval=0)
+    _, j, k = [b.gate.new_epoch() for _ in range(3)]
+    n = Worker()
+    b.attach(n, k)
+    assert b.attach(Worker(), j) is False
+    handlers = {}
+    llm = SimpleNamespace(register_function=handlers.__setitem__)
+    b.register(llm, j)
+    c = Call(seconds=9)
+    await handlers["set_pause"](c)
+    assert b.operator_pause == 4.0 and not texts(n) and "voice link" in c.result
+    b.register(llm, k)
+    await handlers["set_pause"](c)
+    assert b.operator_pause == 9.0 and len(texts(n)) == 1
+
+
+async def test_live_page_leaving_promotes_the_newest_remaining_page():
+    b = Bridge(interval=0)
+    i, j, k = [b.gate.new_epoch() for _ in range(3)]
+    n, old = Worker(), Worker()
+    b.attach(n, k)
+    assert not b.attach(old, j)
+    assert not b.attach(Worker(), i)
+    b._remember("answer", "s", "promoted")
+    b.detach(n)
+    assert b._worker is old and b.gate.epoch == j and b.live(j)
+    await b.drain_background()
+    await spoken(b)
+    assert len(texts(old)) == 1 and "promoted" in texts(old)[0]
+
+
+async def test_only_remaining_page_becomes_live():
+    b = Bridge(interval=0)
+    i, j = b.gate.new_epoch(), b.gate.new_epoch()
+    n = Worker()
+    b.attach(n, j)
+    b.detach(n)
+    assert b.attach(Worker(), i) is True and b.gate.epoch == i

@@ -29,6 +29,7 @@ from pipecat.utils.context.llm_context_summarization import (
 
 from .engines import DEFAULTS
 from .gate import Event
+from .processors import ProjectSpeakFrame
 from .settings import MODELS, SERVERS, VOICES, Service
 
 GROQ_URL = "https://api.groq.com/openai/v1"
@@ -147,11 +148,27 @@ def watch_speech(tts: TTSService, bridge: Any, epoch: int | None = None) -> TTSS
     # dataclass with an is_sync field (pipecat/utils/base_object.py).
     tts._event_handlers["on_tts_request"].is_sync = True
 
+    original = tts.process_frame
+    current: int | None = None
+
+    async def process_frame(frame, direction):
+        nonlocal current
+        if not isinstance(frame, ProjectSpeakFrame):
+            return await original(frame, direction)
+        current = frame.delivery
+        try:
+            await original(frame, direction)
+        finally:
+            current = None
+
+    tts.process_frame = process_frame  # type: ignore[method-assign]
+
     @tts.event_handler("on_tts_request")
     async def _on_tts_request(service: TTSService, context_id: str, text: str) -> None:
         if bridge.live(epoch):
             bridge.gate.on(Event.TTS_REQUESTED, epoch, context_id)
-            bridge.tts_requested(context_id, text)
+            if current is not None:
+                bridge.speech_requested(current, context_id)
 
     interrupted = tts.on_audio_context_interrupted
 

@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from loguru import logger
 from pipecat.adapters.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -20,7 +21,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from . import desktop, routes, services, settings, web
 from .bridge import TOOLS, Bridge
-from .processors import Microphone, MuteGate, Preamble, SpokenReply, Tap
+from .processors import Microphone, MuteGate, Preamble, SpokenReply, Synth, Tap
 
 IDLE_SECONDS = 3600.0  # a Claude Code turn can run for minutes in silence
 POLL_SECONDS = 25.0  # under the 30 s limit of a mod's HTTP call
@@ -46,7 +47,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     params = {"webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True)}
     transport = await create_transport(runner_args, params)
     llm = services.llm(current.llm, prompt=current.prompt)
-    BRIDGE.register(llm)
+    BRIDGE.register(llm, epoch)
 
     context = LLMContext(tools=ToolsSchema(standard_tools=list(TOOLS)))
     window = await services.window(current.llm)
@@ -63,8 +64,9 @@ async def bot(runner_args: RunnerArguments) -> None:
             user,
             llm,
             Preamble(BRIDGE, epoch),
-            SpokenReply(BRIDGE),
+            SpokenReply(BRIDGE, epoch),
             services.watch_speech(services.tts(current.tts, speed=current.speed), BRIDGE, epoch),
+            Synth(BRIDGE, epoch),
             transport.output(),
             Tap(BRIDGE, epoch),
             assistant,
@@ -84,9 +86,13 @@ async def bot(runner_args: RunnerArguments) -> None:
     @worker.rtvi.event_handler("on_client_ready")
     async def _on_client_ready(rtvi: object) -> None:
         if not BRIDGE.live(epoch):
+            await worker.queue_frame(TTSSpeakFrame(
+                "Another page already holds the voice link. Reload this page to take it over."
+            ))
             return
         await BRIDGE.say(f"{current.greeting} {BRIDGE.linked_line()}")
-        await BRIDGE.replay()
+        if BRIDGE.live(epoch):
+            await BRIDGE.replay()
 
     @transport.event_handler("on_client_disconnected")
     async def _on_client_disconnected(transport: object, client: object) -> None:

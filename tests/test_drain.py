@@ -8,7 +8,7 @@ from pipecat.frames.frames import TTSSpeakFrame
 
 from test_bridge import Worker, spoken, voiced
 from voice_relay import gate as gate_module
-from voice_relay.bridge import Speech, Tracked
+from voice_relay.bridge import Speech
 from voice_relay.gate import Event
 
 
@@ -172,11 +172,12 @@ async def test_automatic_replay_is_dropped_by_hold():
     bridge, worker = await voiced("s")
     await bridge.answer(bridge.sessions["s"], "answer")
     await spoken(bridge)
-    bridge.tts_requested("c8", texts(worker)[0])
+    bridge.speech_requested(worker.frames[-1].delivery, "c8")
     bridge.speech_interrupted("c8")
     worker.frames.clear()
     await bridge.hold(60)
     await spoken(bridge)
+    assert [i[3] for i in bridge._missed] == ["answer"]
     assert bridge._queue == []
     assert texts(worker) == []
     assert bridge.held()
@@ -187,7 +188,8 @@ async def test_automatic_replay_is_dropped_by_hold():
 async def test_automatic_replay_queued_while_held_stays_silent():
     bridge, worker = await voiced("s")
     await bridge.hold(None)
-    bridge._contexts["c"] = Tracked("auto", "auto", 1, False, restore=None)
+    await bridge.deliver(Speech("answer", "auto", feed_id=1))
+    bridge.speech_requested(worker.frames.pop().delivery, "c")
     bridge.speech_interrupted("c")
     await spoken(bridge)
     assert texts(worker) == []
@@ -202,8 +204,8 @@ async def test_tapped_replay_during_hold_is_tracked():
     await bridge.replay_feed(event.id)
     await spoken(bridge)
     assert texts(worker) == ["tap"]
-    assert len(bridge._announced) == 1
-    bridge.tts_requested("d", texts(worker)[-1])
+    assert len(bridge._ledger) == 1
+    bridge.speech_requested(worker.frames[-1].delivery, "d")
     bridge.speech_interrupted("d")
     await spoken(bridge)
     assert bridge._queue == []
@@ -225,3 +227,42 @@ async def test_tapped_replay_during_hold_waits_for_dispatcher(monkeypatch):
     await spoken(bridge)
     assert texts(worker) == ["tap"] and bridge.held()
     bridge.detach(worker)
+
+
+async def test_failing_queue_frame_restores_and_keeps_draining():
+    class FailingOnce(Worker):
+        failed = False
+
+        async def queue_frame(self, frame):
+            if isinstance(frame, TTSSpeakFrame) and not self.failed:
+                self.failed = True
+                raise RuntimeError("offline")
+            await super().queue_frame(frame)
+
+    b, _ = await voiced("s")
+    w = FailingOnce()
+    b.attach(w)
+    for text in ("first", "second"):
+        await b.answer(b.sessions["s"], text)
+    await spoken(b)
+    assert [i[3] for i in b._missed] == ["first"]
+    assert texts(w) == ["second"] and b._speaker.done()
+
+
+async def test_hold_keeps_a_cut_item_for_the_catchup():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    b.speech_requested(w.frames[-1].delivery, "c")
+    b.speech_interrupted("c")
+    await b.hold(60)
+    assert not b._queue and [i[3] for i in b._missed] == ["A"]
+    await b.release()
+    await spoken(b)
+    assert len(texts(w)) == 2 and "A" in texts(w)[-1]
+
+
+async def test_untracked_speech_never_enters_the_ledger():
+    b, w = await voiced("s")
+    assert await b.deliver(Speech("note", "hello"))
+    assert type(w.frames[-1]) is TTSSpeakFrame and not b._ledger
