@@ -211,3 +211,105 @@ async def test_hold_blocks_pending_speaker_and_fallback(bridge, monkeypatch):
     await bridge.release()
     await spoken(bridge)
     assert len(worker.frames) == 1
+
+
+async def test_overflow_keeps_order_and_nothing_is_lost(bridge):
+    worker = Worker()
+    bridge._worker = worker
+    sessions = [bridge.sessions.link(f"s{i}", f"s{i}", "")[0] for i in range(12)]
+    answers = [f"result {i:02}" for i in range(12)]
+    await bridge.hold(None)
+    for session, answer in zip(sessions, answers, strict=True):
+        await bridge.answer(session, answer)
+    await bridge.waiting(sessions[0], "approve it")
+    await bridge.release()
+    await spoken(bridge)
+    first, = texts(worker)
+    assert len(bridge._missed) == 3
+    assert first.endswith("and 3 more next time.")
+    assert first.count("result ") == 9
+    assert first.index("approve it") < first.index("result ")
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("catch-up coming Say nothing.")
+    await spoken(bridge)
+    _, second = texts(worker)
+    assert second.count("result ") == 3
+    assert not bridge._missed
+    for text, expected in ((first, answers[:9]), (second, answers[9:])):
+        positions = [text.index(answer) for answer in expected]
+        assert positions == sorted(positions)
+    assert all((first + second).count(item) == 1 for item in ["approve it", *answers])
+
+
+async def test_resume_tool_briefs_pending_items_when_nothing_is_held(bridge):
+    worker = Worker()
+    bridge._worker = worker
+    bridge._remember("answer", "one", "x")
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("catch-up coming Say nothing.")
+    await spoken(bridge)
+    first, = texts(worker)
+    assert first.startswith("While you were away") and "one: x." in first
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_with("nothing was held Say nothing.")
+    await spoken(bridge)
+    assert texts(worker) == [first, "nothing was held"]
+
+
+async def release_with_overflow(bridge, monkeypatch, old_indices):
+    worker = Worker()
+    bridge._worker = worker
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    bridge._catchup_seconds = 100
+    await bridge.hold(None)
+    for i in range(12):
+        at = now[0] - (500 if i in old_indices else 1)
+        bridge._remember("answer", f"p{i}", f"r{i:02d}", at=at, wall=100 + i)
+    await bridge.release()
+    await spoken(bridge)
+    return worker
+
+
+async def test_overflow_older_than_the_window_is_not_promised(bridge, monkeypatch):
+    worker = await release_with_overflow(bridge, monkeypatch, {10, 11})
+    first, = texts(worker)
+    assert first.endswith("and 2 older ones are in the transcript.")
+    assert "next time" not in first
+    assert [i[3] for i in bridge._missed] == []
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("nothing was held Say nothing.")
+
+
+async def test_overflow_inside_the_window_is_promised_and_comes_next_time(bridge, monkeypatch):
+    worker = await release_with_overflow(bridge, monkeypatch, set())
+    first, = texts(worker)
+    assert first.endswith("and 2 more next time.")
+    assert [i[3] for i in bridge._missed] == ["r10", "r11"]
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("catch-up coming Say nothing.")
+    await spoken(bridge)
+    _, second = texts(worker)
+    assert "r10" in second and "r11" in second and "more" not in second
+
+
+async def test_overflow_mixed_ages_say_both(bridge, monkeypatch):
+    worker = await release_with_overflow(bridge, monkeypatch, {11})
+    first, = texts(worker)
+    assert first.endswith("and 1 more next time; 1 older one is in the transcript.")
+    assert [i[3] for i in bridge._missed] == ["r10"]
+
+
+async def test_resume_with_nothing_pending_is_spoken(bridge):
+    worker = Worker()
+    bridge._worker = worker
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("nothing was held Say nothing.")
+    await spoken(bridge)
+    assert texts(worker) == ["nothing was held"]
+    assert bridge.gagged()

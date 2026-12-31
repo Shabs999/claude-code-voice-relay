@@ -429,3 +429,18 @@ def test_pipecat_tts_audio_carries_context_and_transport_takes_any_stop():
     route = getsource(BaseOutputTransport._handle_frame)
     assert ("elif isinstance(frame, TTSStoppedFrame):\n"
             "            await sender.handle_tts_stopped(frame)") in route
+
+
+def test_pipecat_tts_started_travels_in_order_with_the_audio():
+    from pipecat.frames.frames import ControlFrame, TTSStartedFrame
+
+    start = "append_to_audio_context(context_id, TTSStartedFrame(context_id=context_id))"
+    assert start in getsource(TTSService)
+    assert issubclass(TTSStartedFrame, ControlFrame)
+    assert TTSStartedFrame(context_id="x").pts is None
+    route = getsource(BaseOutputTransport._handle_frame)
+    assert "TTSStartedFrame" not in route
+    timed = route.index("elif frame.pts:")
+    assert timed < route.index("await sender.handle_sync_frame(frame)", timed)
+    sync = getsource(BaseOutputTransport.MediaSender.handle_sync_frame)
+    assert "await self._audio_queue.put(frame)" in sync

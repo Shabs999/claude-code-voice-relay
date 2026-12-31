@@ -173,6 +173,7 @@ async def test_automatic_replay_is_dropped_by_hold():
     await bridge.answer(bridge.sessions["s"], "answer")
     await spoken(bridge)
     bridge.speech_requested(worker.frames[-1].delivery, "c8")
+    bridge.audio_began("c8")
     bridge.speech_interrupted("c8")
     worker.frames.clear()
     await bridge.hold(60)
@@ -190,6 +191,7 @@ async def test_automatic_replay_queued_while_held_stays_silent():
     await bridge.hold(None)
     await bridge.deliver(Speech("answer", "auto", feed_id=1))
     bridge.speech_requested(worker.frames.pop().delivery, "c")
+    bridge.audio_began("c")
     bridge.speech_interrupted("c")
     await spoken(bridge)
     assert texts(worker) == []
@@ -206,6 +208,7 @@ async def test_tapped_replay_during_hold_is_tracked():
     assert texts(worker) == ["tap"]
     assert len(bridge._ledger) == 1
     bridge.speech_requested(worker.frames[-1].delivery, "d")
+    bridge.audio_began("d")
     bridge.speech_interrupted("d")
     await spoken(bridge)
     assert bridge._queue == []
@@ -254,6 +257,7 @@ async def test_hold_keeps_a_cut_item_for_the_catchup():
     await b.answer(b.sessions["s"], "A")
     await spoken(b)
     b.speech_requested(w.frames[-1].delivery, "c")
+    b.audio_began("c")
     b.speech_interrupted("c")
     await b.hold(60)
     assert not b._queue and [i[3] for i in b._missed] == ["A"]
@@ -294,3 +298,33 @@ async def test_identical_answer_survives_a_broken_queue_under_hold(monkeypatch):
     with pytest.raises(OSError):
         await b.answer(b.sessions["s"], "A")
     assert [i[3] for i in b._missed] == ["A"]
+
+
+async def test_unheard_cut_under_hold_is_restored_not_spoken():
+    from test_replay_once import sent_answer
+
+    b, w = await sent_answer()
+    b.speech_requested(w.frames[-1].delivery, "c")
+    b.speech_interrupted("c")
+    assert b._queue[0].replayed is False
+    await b.hold(60)
+    assert b._queue == []
+    assert [i[3] for i in b._missed] == ["A"]
+    await spoken(b)
+    assert texts(w) == ["A"]
+    await b.release()
+    await spoken(b)
+    _, catchup = texts(w)
+    assert catchup.startswith("While you were away") and "A" in catchup
+
+
+async def test_tapped_replay_still_speaks_under_hold():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    fid = b.feed.last_id()
+    await b.hold(60)
+    assert await b.replay_feed(fid) is None
+    await spoken(b)
+    assert len(texts(w)) == 2 and "A" in texts(w)[-1]
+    await b.release()

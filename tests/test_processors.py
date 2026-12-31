@@ -430,3 +430,57 @@ async def test_operator_speech_on_a_stale_page_is_recorded():
     assert old in b._talking_pages and b.gate.state is State.IDLE
     await send(UserStoppedSpeakingFrame())
     assert old not in b._talking_pages and b.gate.state is State.IDLE
+
+
+async def test_tap_marks_the_started_context_on_its_first_sample():
+    from unittest.mock import Mock, call
+
+    from pipecat.frames.frames import (
+        InterruptionFrame,
+        TTSAudioRawFrame,
+        TTSStartedFrame,
+        TTSStoppedFrame,
+    )
+
+    from test_bridge import playback
+    from test_bridge import spoken as drain
+    from test_replay_once import sent_answer
+
+    def audio():
+        return TTSAudioRawFrame(bytes(1280), 16000, 1)
+
+    b, w = await sent_answer()
+    d, = b._ledger.values()
+    b.speech_requested(d.id, "c1")
+    b.audio_began = Mock(wraps=b.audio_began)
+    send = playback(b)
+    await send(TTSStartedFrame(context_id="c1"))
+    assert d.began is False
+    await send(audio())
+    assert d.began is True
+    await send(audio())
+    b.audio_began.assert_called_once_with("c1", b.gate.epoch)
+
+    for empty in (False, True):
+        b, w = await sent_answer()
+        b.speech_requested(w.frames[-1].delivery, "c1")
+        await b.answer(b.sessions["s"], "B")
+        await drain(b)
+        b.speech_requested(w.frames[-1].delivery, "c2")
+        first, second = b._ledger.values()
+        b.audio_began = Mock(wraps=b.audio_began)
+        send = playback(b)
+        await send(TTSStartedFrame(context_id="c1"))
+        if not empty:
+            await send(audio())
+        await send(TTSStoppedFrame(context_id="c1"), TTSStartedFrame(context_id="c2"), audio())
+        assert first.began is not empty and second.began
+        contexts = ["c2"] if empty else ["c1", "c2"]
+        assert b.audio_began.call_args_list == [call(ctx, b.gate.epoch) for ctx in contexts]
+
+    b, w = await sent_answer()
+    b.speech_requested(w.frames[-1].delivery, "c1")
+    b.audio_began = Mock(wraps=b.audio_began)
+    await playback(b)(TTSStartedFrame(context_id="c1"), InterruptionFrame(), audio())
+    b.audio_began.assert_not_called()
+    await drain(b)
