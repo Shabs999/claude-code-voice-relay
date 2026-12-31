@@ -487,7 +487,7 @@ async def test_state_with_the_flag_off_matches_the_rc_page_state(wake_config, mo
         "feed_last", "feed_version", "problems", "config", "boot", "telegram",
     }
     assert state["wake"] is None
-    assert set(state) - {"wake"} == rc_keys
+    assert set(state) - {"wake", "ears"} == rc_keys  # combined trial: the ears pick adds its own flag key
     assert "wakeSupported = !!now.wake" in Path("src/voice_relay/web/voice.html").read_text()
 
 
