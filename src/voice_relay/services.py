@@ -32,6 +32,7 @@ from pipecat.utils.context.llm_context_summarization import (
 from .engines import DEFAULTS
 from .gate import Event
 from .processors import ProjectSpeakFrame
+from .record import SPOKE_OVER
 from .settings import MODELS, SERVERS, VOICES, Service
 
 GROQ_URL = "https://api.groq.com/openai/v1"
@@ -41,9 +42,6 @@ SUMMARY_TOKENS = 2000
 CONTEXT_TOKENS = 40_000  # a summary replaces the older messages above this size
 WINDOW_SHARE = 0.6  # of a small server window: room for the reply and the summary call
 KEPT_MESSAGES = 12
-SPOKE_OVER = (
-    "The operator spoke over you, and the speech recognition got no words."  # see the prompt
-)
 SUMMARY_PROMPT = """Summarize this voice session between an operator, a voice agent and Claude Code.
 Keep, as short facts:
 - each task the operator gave, with its conditions and limits;

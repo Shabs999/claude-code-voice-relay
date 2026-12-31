@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+SPOKE_OVER = "The operator spoke over you, and the speech recognition got no words."
+
 # Deterministic filler deny-list. Keep substantive replies verbatim.
 FILLERS = (
     r"sent[.!…]*", r"sent to\b.*", r"done[.!…]*", r"okay[.!…]*",

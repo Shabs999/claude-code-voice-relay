@@ -29,12 +29,13 @@ from pipecat.adapters.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import LLMMessagesAppendFrame, TTSSpeakFrame, TTSUpdateSettingsFrame
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.services.llm_service import FunctionCallParams, LLMService
+from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
 
 from . import settings, terminal
 from .feed import REPLAY_KINDS, Feed, replay_text
 from .gate import Event, SpeechGate
 from .processors import ProjectSpeakFrame
-from .record import Line, filler, task_message
+from .record import SPOKE_OVER, Line, filler, task_message
 from .sessions import ABORT, TASK, Session, Sessions, key, mentioned
 
 PLAYED_TOLERANCE = 0.01
@@ -261,6 +262,7 @@ class Bridge:
         self._drops: dict[str, asyncio.Task[None]] = {}
         self._pending_replay_until = 0.0
         self._pages: dict[int, PipelineWorker] = {}
+        self._recovery: dict[int, EmptyUserTurnConfig] = {}
         self._replayed_worker: PipelineWorker | None = None
         self.tts_provider = ""
         self._hold_until: float | None = None
@@ -558,7 +560,22 @@ class Bridge:
         llm.register_function(RESUME_UPDATES.name, guarded(self._resume_updates))
         llm.register_function(SET_PAUSE.name, guarded(self._set_pause))
 
+    def attach_turn(self, epoch: int, config: EmptyUserTurnConfig) -> None:
+        config.interrupted_prompt = SPOKE_OVER
+        self._recovery[epoch] = config
+
+    def _set_recovery(self, epoch: int | None, on: bool) -> None:
+        page = self.gate.epoch if epoch is None else epoch
+        if page is None:
+            return
+        config = self._recovery.get(page)
+        prompt = SPOKE_OVER if on else None
+        if config is not None and config.interrupted_prompt != prompt:
+            config.interrupted_prompt = prompt
+            logger.debug("replay-once: recovery prompt {} for page {}", "on" if on else "off", page)
+
     def operator_started(self, epoch: int | None = None) -> None:
+        self._set_recovery(epoch, True)
         if epoch is not None:
             self._talking_pages.add(epoch)
         self.gate.on(Event.OPERATOR_STARTED, epoch)
@@ -697,6 +714,8 @@ class Bridge:
         # A sent frame can still reach its inline TTS request after the interruption.
         cut = [d for d in self._ledger.values()
                if d.state == "playing" and (epoch is None or d.epoch == epoch)]
+        if cut:
+            self._set_recovery(epoch, False)
         for d in cut:
             del self._ledger[d.id]
         logger.info(
@@ -729,6 +748,7 @@ class Bridge:
         if self._worker is not worker:
             self._replayed_worker = None
         self._worker = worker
+        self._set_recovery(epoch, True)
         self.gate.reset(epoch)
         self._linked_said = None
         if self._fallback is not None:
@@ -742,6 +762,7 @@ class Bridge:
         epochs = {epoch for epoch, page in self._pages.items() if page is worker}
         for epoch in epochs:
             del self._pages[epoch]
+            self._recovery.pop(epoch, None)
         self._talking_pages.difference_update(epochs)
         restored = self._release_ledger(epochs)
         if self._worker is not worker:
