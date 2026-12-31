@@ -561,7 +561,7 @@ class Bridge:
         self._join = False
 
     def dispatcher_said(self, text: str, cut: bool = False) -> None:
-        if self.wake is not None:
+        if self.wake is not None and not self._gag:
             self.wake.wake_up("reply")
         self._finish_exchange(text, cut)
 

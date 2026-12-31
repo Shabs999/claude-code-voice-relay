@@ -340,3 +340,49 @@ async def test_set_wake_tool_sets_by_voice():
         assert bridge.wake.enabled is enabled and bridge.wake.set_by_voice is True
         assert worker.frames[-1].text == ("Wake phrase on." if enabled else "Wake phrase off.")
         assert bridge.gagged() and call.result.endswith("Say nothing.")
+
+
+async def test_dispatcher_reply_does_not_wake_while_gagged():
+    bridge, _ = await listening()
+    bridge._gag = True
+    bridge.dispatcher_said("Going to sleep.")
+    bridge.wake.wake_up.assert_not_called()
+
+    bridge._gag = False
+    bridge.dispatcher_said("Yes?")
+    bridge.wake.wake_up.assert_called_once_with("reply")
+
+
+async def test_sleep_survives_the_reply_in_both_orders():
+    from unittest.mock import call
+
+    bridge, _ = await listening()
+    await bridge._sleep(Call())
+    bridge.dispatcher_said("Going to sleep.")
+    bridge.wake.sleep.assert_called_once()
+    bridge.wake.wake_up.assert_not_called()
+
+    bridge.wake.reset_mock()
+    bridge._gag = False
+    bridge.dispatcher_said("Going to sleep.")
+    await bridge._sleep(Call())
+    bridge.wake.wake_up.assert_called_once_with("reply")
+    bridge.wake.sleep.assert_called_once()
+    calls = bridge.wake.mock_calls
+    assert calls.index(call.sleep()) > calls.index(call.wake_up("reply"))
+
+
+def test_talk_bar_is_the_base_layout_until_wake_is_supported():
+    from pathlib import Path
+
+    page = Path("src/voice_relay/web/voice.html").read_text()
+    bar = page.split("\n.talk-bar {", 1)[1].split("}", 1)[0]
+    assert "max-height: 56px" in bar and "flex-wrap" not in bar
+    end = page.split("\n.talk-end {", 1)[1].split("}", 1)[0]
+    assert "margin-left: auto; flex: none;" in end
+    assert ".prefs { display: flex; gap: 6px; }" in page.splitlines()
+    assert ".talk-bar.wrap {" in page
+    assert '<button class="chip hidden" id="listen"' in page
+    prefs = page.split("function renderPrefs()", 1)[1].split("\n}", 1)[0]
+    assert 'classList.toggle("hidden", !wakeSupported)' in prefs
+    assert 'classList.toggle("wrap", wakeSupported)' in prefs
