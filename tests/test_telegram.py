@@ -366,9 +366,11 @@ async def test_ack_failure_retry_queues_once(monkeypatch, tmp_path) -> None:
     data = markup[1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
     original = api.call
 
+    offsets = []
+
     async def fail_ack(method, **params):
         if method == "answerCallbackQuery":
-            assert telegram.MapStore.load(door.map.path).offset == 11
+            offsets.append(telegram.MapStore.load(door.map.path).offset)
             raise RuntimeError("ack failed")
         return await original(method, **params)
 
@@ -380,6 +382,7 @@ async def test_ack_failure_retry_queues_once(monkeypatch, tmp_path) -> None:
     await door._dispatch(update)
     assert bridge.sessions["sid"].commands.qsize() == 1
     reloaded = telegram.MapStore.load(door.map.path)
+    assert offsets == [0]
     assert reloaded.offset == 11
     assert not reloaded.pending
 
@@ -715,7 +718,7 @@ async def test_unknown_option_expired(monkeypatch, tmp_path) -> None:
     door, bridge, api = _door(monkeypatch, tmp_path)
     await _link(bridge)
     await door._callback({"id": "missing", "from": {"id": 42}, "data": "opt:unknown:1"})
-    assert api.calls[-1][1]["text"] == "That choice expired."
+    assert "reply with the number" in api.calls[-1][1]["text"].lower()
     assert bridge.sessions["sid"].commands.empty()
 
 
@@ -1918,3 +1921,159 @@ def test_map_mirror_round_trip(tmp_path):
     assert door._mirror("shop") == "mine"
     assert door._mirror("other") == "all"
     assert door._mirror("unlisted") == "all"
+
+
+async def test_late_choice(monkeypatch, tmp_path):
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    session = bridge.sessions["sid"]
+    await door.on_update(session, "needs-you", "Choose", ["a", "b"])
+    choice, record = next(iter(door.map.pending.items()))
+    record["at"] -= 3600
+    door.map.save()
+    door.map = telegram.MapStore.load(door.map.path)
+    query = {"id": "q", "from": {"id": 42}, "data": f"opt:{choice}:1",
+             "message": {"message_id": 1, "chat": {"id": 42}}}
+    await door._callback(query)
+    assert "tapped option 1" in session.commands.get_nowait()["text"]
+    assert not door.map.pending
+    await door.on_answer(session, "Choose?\n1. A\n2. B")
+    choice = next(iter(door.map.pending))
+    await door.on_answer(session, "Finished.")
+    await door._callback({**query, "data": f"opt:{choice}:2"})
+    assert session.commands.empty()
+    assert "reply with the number" in api.calls[-2][1]["text"].lower()
+    assert api.calls[-1][0] == "editMessageReplyMarkup"
+
+
+async def test_album_route(monkeypatch, tmp_path):
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    session = bridge.sessions["sid"]
+    session.folder = str(tmp_path)
+    monkeypatch.setattr(telegram, "ALBUM_WAIT", 0.01)
+    await door._dispatch(_photo_msg("shop photos", mid=1, group="g"))
+    first = door._album_tasks["g"]
+    await door._dispatch(_photo_msg("", mid=2, group="g"))
+    assert door._album_tasks["g"] is not first
+    await door._album_tasks["g"]
+    assert session.commands.get_nowait()["text"].count("Attached:") == 2
+    await door._dispatch(_photo_msg("", mid=3, group="g"))
+    await door._album_tasks["g"]
+    assert "Attached:" in session.commands.get_nowait()["text"]
+    assert not any(p.get("reply_markup") for _, p in api.calls)
+    deadline, name = door._album_routes["g"]
+    assert 59 < deadline - time.monotonic() <= 60
+    door._album_routes["g"] = (time.monotonic() - 1, name)
+    await door._dispatch(_photo_msg("", mid=4, group="g"))
+    await door._album_tasks["g"]
+    assert api.calls[-1][1]["text"] == "Which project?"
+
+
+async def test_dispatch_offset(monkeypatch, tmp_path):
+    door, _, api = _door(monkeypatch, tmp_path)
+    seen = []
+
+    async def handle(text, message):
+        door.map.save()
+        seen.append(telegram.MapStore.load(door.map.path).offset)
+        if text == "fail":
+            raise ValueError
+        if text == "cancel":
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(door, "_inbound_text", handle)
+    await door._dispatch(_msg("ok"))
+    await door._dispatch(_msg("fail", mid=2))
+    assert "ValueError" in api.calls[-1][1]["text"]
+    with pytest.raises(asyncio.CancelledError):
+        await door._dispatch(_msg("cancel", mid=3))
+    assert seen == [0, 2, 3]
+    assert telegram.MapStore.load(door.map.path).offset == 3
+
+
+async def test_dnd_limits(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    door, _, api = _door(monkeypatch, tmp_path)
+    monkeypatch.setattr(telegram, "DND_QUEUE_MAX", 1)
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    for text in ("retry", "old", "new"):
+        door.map.queue_dnd({"kind": "waiting", "session": "shop", "text": text,
+                            "failed": text == "retry"})
+    assert [i["text"] for i in door.map.dnd_queue] == ["retry", "new"]
+    await door._flush_dnd()
+    assert "1 earlier item was dropped" in api.calls[0][1]["text"]
+    assert telegram.MapStore.load(door.map.path).dnd_dropped == 0
+    sleep.assert_awaited_once_with(1.1)
+
+
+async def test_url_and_history():
+    url = "https://example.com/_private_/__dir__"
+    assert telegram.markdown_html(url + " _ok_") == url + " <i>ok</i>"
+    client = telegram.HttpxOpenAI()
+    await client.close()
+    assert client.calls.maxlen == 50
+
+
+async def test_note_summary(monkeypatch, tmp_path):
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    source = ("Tests passed.\n```sh\ngit status\n```\n`npm test` /tmp/a src/main.py "
+              "https://example.com\n" + "longer " * 120)
+    await door.on_answer(bridge.sessions["sid"], source)
+    assert "git status" in api.calls[0][1]["text"]
+    assert door.openai.calls[0][1]["text"] == "Tests passed. Details are in the message."
+    assert telegram.voice_note_text("Done.\n`git status`") == "Done. Details are in the message."
+    assert telegram.voice_note_text("Ready. " + "x" * 700) == "Ready. Details are in the message."
+    assert telegram.voice_note_text("x" * 700) == "Details are in the message."
+
+
+async def test_busy_offline(monkeypatch, tmp_path):
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    other, _ = bridge.sessions.link("s2", "office", "/tmp")
+    other.polled -= 30
+    bridge.sessions["sid"].running = True
+    await door._dispatch(_msg("shop check"))
+    assert "(busy, will read it after the current step)" in api.calls[-1][1]["text"]
+    await door._dispatch(_msg("check", mid=2))
+    assert api.calls[-1][1]["text"] == "Which project?\nOffline: office"
+    assert len(api.calls[-1][1]["reply_markup"]["inline_keyboard"]) == 1
+
+
+async def test_task_log(monkeypatch, tmp_path):
+    door, bridge, _ = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    lines = []
+    sink = telegram.logger.add(lambda msg: lines.append(str(msg)), level="INFO")
+    try:
+        await door._dispatch(_msg("shop check\nthe latest build please extra tail"))
+    finally:
+        telegram.logger.remove(sink)
+    assert len(lines) == 1
+    assert "telegram" in lines[0] and "shop check the" in lines[0] and "tail" not in lines[0]
+
+
+async def test_permission_text(monkeypatch, tmp_path):
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    await door.on_waiting(bridge.sessions["sid"], "run a command: echo <a> & b")
+    expected = "<b>shop</b> wants to run a command\n<code>echo &lt;a&gt; &amp; b</code>"
+    assert api.calls[-1][1]["text"] == expected
+    door.map.queue_dnd({"kind": "waiting", "session": "shop", "text": "Bash echo <a> & b"})
+    await door._flush_dnd()
+    assert api.calls[-1][1]["text"] == expected
+    assert "Bash" not in api.calls[-2][1]["text"]
+    hook = (Path(__file__).parents[1] / "hooks/register.ts").read_text()
+    assert "run a command: " in hook
+
+
+async def test_edited_ignored(monkeypatch, tmp_path):
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    await door._dispatch({"update_id": 2, "edited_message": _msg("shop run")["message"]})
+    assert bridge.sessions["sid"].commands.empty()
+    assert not api.calls
+    assert door.map.offset == 3

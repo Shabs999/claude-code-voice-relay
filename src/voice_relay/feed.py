@@ -33,6 +33,27 @@ def spoken_part(text: str) -> str:
     return text[:SPOKEN_MAX]
 
 
+def voice_note_text(text: str) -> str:
+    """Keep the original feed and option labels intact when shortening Telegram audio."""
+    source = re.split(r"(?m)^---$", text.replace("\r\n", "\n"), maxsplit=1)[0].strip()
+    clean = re.sub(r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]+`", "", source, flags=re.S)
+    clean = re.sub(
+        r"(?m)^[ \t]*(?:(?:Run|run) )?(?:\$ |(?:git|npm|pip|python3?|curl|uv|pytest|bash) )[^\n]*",
+        "", clean,
+    )
+    clean = re.sub(r"(?i)https?://\S+|(?<!\w)(?:[\w.~:-]+)?[/\\][^\s]+", "", clean)
+    if clean == source and len(clean) <= SPOKEN_MAX:
+        return clean
+    notice = "Details are in the message."
+    room = SPOKEN_MAX - len(notice) - 1
+    clean = " ".join(clean.split())
+    if len(clean) > room:
+        end = max((m.end() for m in re.finditer(r"[.!?](?=\s|$)", clean) if m.end() <= room),
+                  default=0)
+        clean = clean[:end]
+    return f"{clean} {notice}".strip()
+
+
 def _spoken_option_lines(text: str) -> list[str]:
     lines = text.replace("\r\n", "\n").splitlines()
     for index, line in enumerate(lines):
