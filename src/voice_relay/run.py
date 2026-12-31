@@ -4,6 +4,7 @@ the mod, the tray and the settings page."""
 from __future__ import annotations
 
 import sys
+from contextlib import suppress
 from dataclasses import replace
 
 from loguru import logger
@@ -29,17 +30,28 @@ POLL_SECONDS = 25.0  # under the 30 s limit of a mod's HTTP call
 
 BRIDGE = Bridge(interval=30.0)
 WAKE = Wake()
-BRIDGE.wake = WAKE
 MICROPHONE = Microphone()
 PREFS = routes.Prefs()
+
+
+def configure_wake(current: settings.Settings) -> None:
+    WAKE.seconds = current.wake_seconds
+    if not current.wake:
+        WAKE.set_by_voice = False
+    if not WAKE.set_by_voice:
+        WAKE.enabled = current.wake
+    BRIDGE.wake = WAKE if current.wake else None
+
+
+# Keep the settings page available to report and correct invalid values.
+with suppress(settings.SettingsError):
+    configure_wake(settings.load())
 
 
 async def bot(runner_args: RunnerArguments) -> None:
     """Runs one voice session with the settings saved now. The runner calls it per client."""
     current = settings.load()
-    if not WAKE.set_by_voice:
-        WAKE.enabled = current.wake
-    WAKE.seconds = current.wake_seconds
+    configure_wake(current)
     epoch = BRIDGE.gate.new_epoch()
     if current.tts.provider == "openai":
         current = replace(current, speed=PREFS.speed if PREFS.speed is not None else current.speed,
@@ -125,7 +137,8 @@ def watch_operator(user, worker, bridge, epoch, strategy):
 
     @user.event_handler("on_user_turn_message_added")
     async def _operator_said(aggregator, message) -> None:
-        if bridge.operator_heard(message.content, epoch) and bridge.wake.enabled:
+        if (bridge.operator_heard(message.content, epoch)
+                and bridge.wake is not None and bridge.wake.enabled):
             await worker.rtvi.send_server_message({
                 "type": "heard", "text": without_phrase(message.content),
             })

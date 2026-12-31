@@ -386,3 +386,123 @@ def test_talk_bar_is_the_base_layout_until_wake_is_supported():
     prefs = page.split("function renderPrefs()", 1)[1].split("\n}", 1)[0]
     assert 'classList.toggle("hidden", !wakeSupported)' in prefs
     assert 'classList.toggle("wrap", wakeSupported)' in prefs
+
+
+@pytest.fixture
+def wake_config(monkeypatch):
+    from voice_relay import run
+
+    monkeypatch.setattr(run.WAKE, "set_by_voice", False)
+    monkeypatch.setattr(run.WAKE, "enabled", run.WAKE.enabled)
+    monkeypatch.setattr(run.WAKE, "seconds", run.WAKE.seconds)
+    monkeypatch.setattr(run.BRIDGE, "wake", run.BRIDGE.wake)
+    return run
+
+
+def test_flag_off_leaves_the_bridge_without_a_wake_object(wake_config):
+    run = wake_config
+    run.configure_wake(SimpleNamespace(wake=False, wake_seconds=20.0))
+    assert run.BRIDGE.wake is None
+    assert run.WAKE.enabled is False
+
+    current = SimpleNamespace(wake=True, wake_seconds=30.0)
+    run.configure_wake(current)
+    assert run.BRIDGE.wake is run.WAKE
+    assert run.WAKE.enabled is True
+    assert run.WAKE.seconds == 30.0
+
+    run.WAKE.set_by_voice = True
+    run.WAKE.enabled = False
+    run.configure_wake(current)
+    assert run.BRIDGE.wake is run.WAKE
+    assert run.WAKE.enabled is False
+
+
+def test_flag_off_clears_voice_override(wake_config):
+    run = wake_config
+    run.WAKE.set_by_voice = True
+    run.WAKE.enabled = True
+    run.configure_wake(SimpleNamespace(wake=False, wake_seconds=20.0))
+    assert run.BRIDGE.wake is None
+    assert not run.WAKE.enabled
+    assert not run.WAKE.set_by_voice
+
+    run.configure_wake(SimpleNamespace(wake=True, wake_seconds=20.0))
+    assert run.BRIDGE.wake is run.WAKE
+    assert run.WAKE.enabled
+
+
+async def test_stderr_filters_room_speech_after_flag_flip(monkeypatch):
+    from fastapi import FastAPI
+
+    from voice_relay import telegram
+
+    bridge = Bridge(interval=0)
+    assert bridge.wake is None
+    app = FastAPI()
+    monkeypatch.setattr(desktop, "_tray", lambda port: None)
+    monkeypatch.setattr(telegram, "Door", lambda bridge: None)
+    monkeypatch.setattr(desktop, "logging", Mock())
+    sinks = {desktop.sys.stderr: lambda record: True}  # Runner's initial sink
+    monkeypatch.setattr(desktop, "logger", Mock(
+        remove=sinks.clear,
+        add=lambda sink, **kwargs: sinks.update({sink: kwargs["filter"]}),
+    ))
+    desktop.lifespan(app, port=0, active=lambda: True, bridge=bridge)
+    record = dict(name="pipecat.services.whisper.base_stt", message="Transcription: room")
+    async with app.router.lifespan_context(app):
+        assert sinks[desktop.sys.stderr](record)
+        strategy(bridge)
+        assert bridge.wake.enabled and not bridge.wake.awake
+        assert not sinks[desktop.sys.stderr](record)
+
+
+async def test_state_with_the_flag_off_matches_the_rc_page_state(wake_config, monkeypatch):
+    from pathlib import Path
+
+    import httpx
+    from fastapi import FastAPI
+
+    from voice_relay import routes, settings
+    from voice_relay.processors import Microphone
+
+    run = wake_config
+    run.configure_wake(SimpleNamespace(wake=False, wake_seconds=20.0))
+    assert run.BRIDGE.wake is None
+
+    monkeypatch.setattr(settings, "environment", lambda: {})
+    monkeypatch.setattr(settings, "problems", lambda: [])
+    monkeypatch.setattr(settings, "version", lambda: "test")
+    b = Bridge(interval=0)
+    b.wake = None
+    app = FastAPI()
+    routes.mount(app, bridge=b, microphone=Microphone(), token="test-token", port=7860, poll=0)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost:7860",
+        headers={"authorization": "Bearer test-token"},
+    ) as client:
+        state = (await client.get("/desktop/state")).json()
+    rc_keys = {
+        "voice", "muted", "held", "held_until", "prefs", "sessions", "aimed",
+        "feed_last", "feed_version", "problems", "config", "boot", "telegram",
+    }
+    assert state["wake"] is None
+    assert set(state) - {"wake"} == rc_keys
+    assert "wakeSupported = !!now.wake" in Path("src/voice_relay/web/voice.html").read_text()
+
+
+async def test_watch_operator_survives_a_bridge_without_wake():
+    from voice_relay.run import watch_operator
+
+    bridge, word = strategy()
+    bridge.wake = None
+    bridge.operator_heard = Mock(return_value=True)
+    params = LLMUserAggregatorParams(user_turn_strategies=strategies(word))
+    user, _ = LLMContextAggregatorPair(LLMContext(), user_params=params)
+    worker = Worker()
+    worker.rtvi = AsyncMock()
+    watch_operator(user, worker, bridge, bridge.gate.epoch, word)
+    handler = user._event_handlers["on_user_turn_message_added"].handlers[-1]
+    await handler(user, SimpleNamespace(content="hello"))
+    bridge.operator_heard.assert_called_once_with("hello", bridge.gate.epoch)
+    worker.rtvi.send_server_message.assert_not_awaited()

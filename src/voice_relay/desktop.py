@@ -88,7 +88,7 @@ def lifespan(app: FastAPI, *, port: int, active: Callable[[], bool], bridge: Any
         from . import telegram
 
         # The runner installs a DEBUG stderr sink, redirected to start.log by launch().
-        if bridge is not None and bridge.wake is not None:
+        if bridge is not None:
             logger.remove()
             logger.add(sys.stderr, level="DEBUG", filter=_no_transcripts(bridge))
         logger.add(LOG_FILE, level="DEBUG", rotation="20 MB", retention=2, enqueue=True,
