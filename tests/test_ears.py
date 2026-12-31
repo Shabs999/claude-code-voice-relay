@@ -175,3 +175,40 @@ async def test_ears_route_flag_and_state(monkeypatch):
         assert (await ears())["out"]
         response = await client.post("/desktop/mute", json={"muted": False})
         assert response.status_code == 204 and not (await ears())["out"]
+
+
+async def test_bad_hold_minutes_leave_the_ears_hold_untouched(voice):
+    b, _ = voice
+
+    def check_and_release():
+        assert b.ears is True
+        assert b.held()
+        assert b._hold_until == float("inf")
+        assert b._hold_timer is None
+        assert b.ears_in("unmute") is True
+        assert b.held() is False
+
+    for minutes in (999, "ten"):
+        await b.ears_out()
+        with pytest.raises(ValueError):
+            await b.hold(minutes)
+        check_and_release()
+
+    await b.ears_out()
+    await b._hold_updates(SimpleNamespace(arguments={"minutes": 999}, result_callback=AsyncMock()))
+    check_and_release()
+
+
+def test_pause_handler_marks_ears_out_at_once():
+    from pathlib import Path
+
+    page = Path("src/voice_relay/web/voice.html").read_text()
+    setup = page.split("function earsSetup()", 1)[1].split("\nfunction ", 1)[0]
+    assert setup.count("audio.pause()") == 1
+    assert 'for (const action of ["pause", "play", "stop"])' in setup
+    assert setup.count(".setActionHandler(") == 1
+    assert ".setActionHandler(action," in setup
+    assert '{ ears: "out" }' in setup
+    post = next(line for line in setup.splitlines() if '{ ears: "out" }' in line)
+    assert "earsOut = true" in post
+    assert "show()" in post

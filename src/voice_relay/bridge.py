@@ -356,11 +356,11 @@ class Bridge:
         return True
 
     async def hold(self, minutes: float | None) -> str:
-        self._ears = False
         if minutes is not None and (
             type(minutes) not in (int, float) or (minutes != 0 and not 1 <= minutes <= 720)
         ):
             raise ValueError("minutes: expected 1 to 720")
+        self._ears = False
         if self._hold_timer is not None:
             self._hold_timer.cancel()
         self._hold_until = time.monotonic() + minutes * 60 if minutes else float("inf")

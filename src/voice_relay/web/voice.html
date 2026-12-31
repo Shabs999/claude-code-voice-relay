@@ -477,7 +477,7 @@ function earsSetup() {
           if (earsEnabled && earsOut) desktopApi("/desktop/hold", { off: true }).catch(() => {});
         } else if (action === "pause" || earsEnabled) {
           audio.pause();
-          if (earsEnabled) desktopApi("/desktop/hold", { ears: "out" }).catch(() => {});
+          if (earsEnabled) desktopApi("/desktop/hold", { ears: "out" }).then(({ held }) => { if (held) { earsOut = true; show(); } }).catch(() => {});
         }
       });
     } catch { earsMissing(`mediaSession.${action}`); }
