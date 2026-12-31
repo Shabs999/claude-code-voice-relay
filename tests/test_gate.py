@@ -414,6 +414,12 @@ def test_pipecat_audio_context_items_carry_errors_and_stops():
     assert "TTSStoppedFrame(context_id=context_id)" in getsource(TTSService._end_audio_context)
 
 
+def test_pipecat_quiet_context_ends_by_timeout_sentinel():
+    source = getsource(TTSService._next_audio_context_item)
+    assert "TimeoutError" in source and "self._stop_frame_timeout_s" in source
+    assert "append_to_audio_context(context_id, None)" in getsource(TTSService.remove_audio_context)
+
+
 def test_pipecat_tts_audio_carries_context_and_transport_takes_any_stop():
     from pipecat.frames.frames import TTSAudioRawFrame
 

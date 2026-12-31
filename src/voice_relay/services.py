@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
 import types
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -177,6 +178,17 @@ def watch_speech(tts: TTSService, bridge: Any, epoch: int | None = None) -> TTSS
     async def on_audio_context_interrupted(context_id: str) -> None:
         await interrupted(context_id)
         bridge.speech_interrupted(context_id, epoch)
+
+    next_item = tts._next_audio_context_item
+
+    async def next_audio_context_item(context_id):
+        start = time.monotonic()
+        item = await next_item(context_id)
+        if item is None and time.monotonic() - start >= tts._stop_frame_timeout_s - 0.1:
+            bridge.synthesis_failed(context_id, "went quiet", epoch)
+        return item
+
+    tts._next_audio_context_item = next_audio_context_item  # type: ignore[method-assign]
 
     push_item = tts._push_audio_context_item
     push_error = tts.push_error_frame

@@ -752,3 +752,75 @@ async def test_cut_replay_on_a_stale_page_is_dropped_not_restored():
     b.attach(Worker())
     b.speech_interrupted(epoch=old)
     assert not b._missed and not b._ledger and not b._queue
+
+
+async def test_context_that_went_quiet_is_restored():
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.tests.utils import run_test
+    from pipecat.transports.base_output import BaseOutputTransport
+    from pipecat.transports.base_transport import TransportParams
+
+    from voice_relay.processors import Synth, Tap
+
+    class Out(BaseOutputTransport):
+        start = BaseOutputTransport.set_transport_ready
+
+        async def write_audio_frame(self, frame):
+            return True
+
+    async def synthesize(text, context_id):
+        yield TTSAudioRawFrame(bytes(48000), 24000, 1, context_id=context_id)
+        await asyncio.sleep(0.05)
+        yield TTSAudioRawFrame(bytes(9600), 24000, 1, context_id=context_id)
+
+    b, w = await sent_answer()
+    ep = b.gate.epoch
+    b.synthesis_failed = Mock(wraps=b.synthesis_failed)
+    tts = watch_speech(OpenAITTSService(api_key="offline"), b, ep)
+    tts._stop_frame_timeout_s = 0.02
+    tts.run_tts = synthesize
+    out = Out(TransportParams(audio_out_enabled=True, audio_out_sample_rate=24000,
+                              audio_out_end_silence_secs=0))
+    await run_test(Pipeline([tts, Synth(b, ep), out, Tap(b, ep)]), frames_to_send=[w.frames[-1]])
+    assert missed(b) == ["A"] and not b._ledger
+    assert any(c.args[1] == "went quiet" for c in b.synthesis_failed.call_args_list)
+
+
+async def test_unheard_answer_on_a_stale_page_is_briefed_on_the_live_page():
+    b, w = await sent_answer()
+    ep = b.gate.epoch
+    n = Worker()
+    b.attach(n)
+    await b.replay()
+    await spoken(b)
+    assert not texts(n)
+    await confirm(b, w, "c", epoch=ep, written=0)
+    await b.drain_background()
+    await spoken(b)
+    assert len(texts(n)) == 1
+    assert "While you were away" in texts(n)[0] and "A" in texts(n)[0]
+    assert missed(b) == []
+
+
+async def test_stop_with_an_unknown_stamp_sweeps_nothing():
+    b, _ = await two_requests()
+    for i in range(600):
+        b.context_requested(f"k{i}", b.gate.epoch)
+    await playback(b)(TTSStoppedFrame(context_id="zz"))
+    assert [d.state for d in b._ledger.values()] == ["playing", "playing"]
+    assert missed(b) == []
+    assert len(b._ctx_seq) <= 512
+
+
+async def test_floor_uses_the_speed_of_the_page_that_spoke():
+    b, w = await voiced("s")
+    text = "x" * 300
+    await b.answer(b.sessions["s"], text)
+    await spoken(b)
+    ep = b.gate.epoch
+    b.attach(Worker())
+    await b.update_prefs(2.0, "alloy")
+    await confirm(b, w, "c", epoch=ep, produced=4.5)
+    assert missed(b) == [text]
+    await b.drain_background()
+    await spoken(b)

@@ -225,6 +225,7 @@ class Delivery:
     written: float = 0.0
     failed: str | None = None
     seq: int = 0
+    speed: float = 1.0
 
 
 def _heard(d: Delivery) -> bool:
@@ -588,7 +589,7 @@ class Bridge:
             return await self.say(item.text)
         self._delivery_id += 1
         d = Delivery(self._delivery_id, item.text, item.feed_id, item.replayed,
-                     restore, self.gate.epoch)
+                     restore, self.gate.epoch, speed=self.speed)
         self._ledger[d.id] = d
         ok = await self.say(item.text, delivery=d)
         # A page change during queue_frame may already have released this delivery.
@@ -612,7 +613,7 @@ class Bridge:
         self._req_seq += 1
         self._ctx_seq[context_id] = self._req_seq
         self._ctx_seq.move_to_end(context_id)
-        if len(self._ctx_seq) > 64:
+        if len(self._ctx_seq) > 512:
             self._ctx_seq.popitem(last=False)
 
     def speech_requested(
@@ -665,16 +666,24 @@ class Bridge:
         d = self._playing(context_id)
         if d and d.epoch == page:
             del self._ledger[d.id]
-            expected = len(d.text) / (CHARS_PER_SECOND * self.speed)
+            expected = len(d.text) / (CHARS_PER_SECOND * d.speed)
             if d.produced < MIN_PRODUCED_FRACTION * expected:
                 d.failed = "short synthesis"
             if not _heard(d) and d.restore:
                 d.restore()
+                if d.epoch != self.gate.epoch and self._worker is not None:
+                    self._replayed_worker = None
+                    self._telegram_background(
+                        self.replay(),
+                        "voice: re-briefing after a stale page lost an item failed: {}",
+                    )
                 logger.info("delivery {} ended with {:.2f} of {:.2f} s written, failed={}: "
                             "back in the catch-up", d.id, d.written, d.produced, d.failed)
 
         # The TTS serializes requests, including untracked Dispatcher speech.
-        seq = self._ctx_seq.get(context_id, float("inf"))
+        seq = self._ctx_seq.get(context_id)
+        if seq is None:
+            return
         for older in list(self._ledger.values()):
             if older.epoch == page and older.state == "playing" and older.seq < seq:
                 del self._ledger[older.id]
@@ -1041,9 +1050,6 @@ class Bridge:
                 "telegram: answer hook failed: {}",
             )
         spoken, detail = split_answer(text)
-        self._missed = deque(
-            (i for i in self._missed if i[1:4] != ("answer", session.name, spoken)), maxlen=500,
-        )
         content = (
             ANSWER_SPLIT.format(name=session.name, spoken=spoken, detail=detail)
             if detail else ANSWER.format(name=session.name, answer=spoken)
@@ -1056,6 +1062,9 @@ class Bridge:
         if self._worker is None:
             self._remember("answer", session.name, spoken)
             return False
+        self._missed = deque(
+            (i for i in self._missed if i[1:4] != ("answer", session.name, spoken)), maxlen=500,
+        )
         self._enqueue(Speech("answer", self._named(session, spoken),
                              missed=("answer", session.name, spoken), feed_id=event.id))
         return True

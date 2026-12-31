@@ -277,3 +277,20 @@ async def test_promotion_note_is_spoken_under_hold():
     await b.drain_background()
     await spoken(b)
     assert texts(w) == ["This page has the voice link now."] and not b._queue
+
+
+async def test_identical_answer_survives_a_broken_queue_under_hold(monkeypatch):
+    b, w = await voiced("s")
+    await b.hold(None)
+    await b.answer(b.sessions["s"], "A")
+
+    original = w.queue_frame
+
+    async def fail_once(frame):
+        monkeypatch.setattr(w, "queue_frame", original)
+        raise OSError("offline")
+
+    monkeypatch.setattr(w, "queue_frame", fail_once)
+    with pytest.raises(OSError):
+        await b.answer(b.sessions["s"], "A")
+    assert [i[3] for i in b._missed] == ["A"]
