@@ -26,7 +26,12 @@ from typing import Any
 
 from loguru import logger
 from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.frames.frames import LLMMessagesAppendFrame, TTSSpeakFrame, TTSUpdateSettingsFrame
+from pipecat.frames.frames import (
+    InterruptionWorkerFrame,
+    LLMMessagesAppendFrame,
+    TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
@@ -268,6 +273,8 @@ class Bridge:
         self._recovery: dict[int, EmptyUserTurnConfig] = {}
         self._replayed_worker: PipelineWorker | None = None
         self.tts_provider = ""
+        self.ears_enabled = False
+        self._ears = False
         self._hold_until: float | None = None
         self._hold_timer: asyncio.Task | None = None
         self._queue: list[Update | Speech] = []
@@ -327,31 +334,61 @@ class Bridge:
             return False
         return True
 
+    @property
+    def ears(self) -> bool:
+        return self._ears
+
+    async def ears_out(self) -> bool:
+        worker = self._worker
+        if worker is None:
+            return False
+        if self._ears:
+            return True
+        await self.hold(None)
+        self._ears = True
+        await worker.queue_frame(InterruptionWorkerFrame())
+        logger.info("ears: out; holding updates and cutting the current sentence")
+        return True
+
+    def ears_in(self, reason: str) -> bool:
+        if not self._ears:
+            return False
+        self._ears = False
+        items = self._clear_hold()
+        if items:
+            self._enqueue(self._catchup(items))
+        logger.info("ears: in ({}); catch-up queued", reason)
+        return True
+
     async def hold(self, minutes: float | None) -> str:
         if minutes is not None and (
             type(minutes) not in (int, float) or (minutes != 0 and not 1 <= minutes <= 720)
         ):
             raise ValueError("minutes: expected 1 to 720")
+        self._ears = False
         if self._hold_timer is not None:
             self._hold_timer.cancel()
         self._hold_until = time.monotonic() + minutes * 60 if minutes else float("inf")
+        self._queue = self._hold_pending(self._queue)
+        self._hold_timer = asyncio.create_task(self._end_hold()) if minutes else None
+        return (f"holding updates for {minutes:g} minutes" if minutes
+                else "holding updates until you turn it off")
+
+    def _hold_pending(self, items: list[Update | Speech]) -> list[Update | Speech]:
         kept: list[Update | Speech] = []
-        for item in self._queue:
+        for item in items:
             if isinstance(item, Update):
                 self._remember_update(item)
             elif item.kind == "replay" and not item.replayed and item.restore is None:
                 kept.append(item)
             elif restore := self._payload(item):
                 restore()
-        self._queue = kept
         pending = {item[0] for item in self._missed}
         self._update_seen = [
             (item, "held" if item.at in pending else outcome)
             for item, outcome in self._update_seen
         ]
-        self._hold_timer = asyncio.create_task(self._end_hold()) if minutes else None
-        return (f"holding updates for {minutes:g} minutes" if minutes
-                else "holding updates until you turn it off")
+        return kept
 
     async def _end_hold(self) -> None:
         assert self._hold_until is not None
@@ -378,6 +415,7 @@ class Bridge:
     async def release(self) -> bool:
         if self._hold_until is None:
             return False
+        self._ears = False
         items = self._clear_hold()
         if items:
             await self._deliver_catchup(items)
@@ -402,7 +440,9 @@ class Bridge:
 
     async def _resume_updates(self, params: FunctionCallParams) -> None:
         released = await self.release()
-        if released:
+        if released or any(
+            isinstance(i, Speech) and i.kind == "catchup" for i in self._queue
+        ):
             message = "released, catch-up coming"
             await self.say(message)
         else:
@@ -443,6 +483,8 @@ class Bridge:
     def operator_said(self, text: str, *, typed: bool = False) -> None:
         if not text.strip():
             return
+        if self._ears and not typed:
+            self.ears_in("words")
         self._gag = False
         self._spoke_at = time.monotonic()
         now = time.time()
@@ -773,6 +815,10 @@ class Bridge:
             self._replayed_worker = None
         self._worker = worker
         self._set_recovery(epoch, True)
+        if self._ears:
+            self._ears = False
+            self._hold_until = None
+            logger.info("ears: new page; flag cleared")
         self.gate.reset(epoch)
         self._linked_said = None
         if self._fallback is not None:
@@ -797,6 +843,9 @@ class Bridge:
                 )
             return
         self._replayed_worker = None
+        if self._ears:
+            self._ears = False
+            self._hold_until = None
         self._worker = None
         self.gate.reset(None)
         if self._fallback is not None:
@@ -1026,6 +1075,10 @@ class Bridge:
             items, self._queue = self._queue, []
             index = 0
             while index < len(items):
+                if self.held():
+                    # The initial hold sweep could not see this in-flight batch.
+                    self._queue[:0] = self._hold_pending(items[index:])
+                    break
                 item = items[index]
                 if isinstance(item, Speech):
                     await self.deliver(item)

@@ -444,3 +444,13 @@ def test_pipecat_tts_started_travels_in_order_with_the_audio():
     assert timed < route.index("await sender.handle_sync_frame(frame)", timed)
     sync = getsource(BaseOutputTransport.MediaSender.handle_sync_frame)
     assert "await self._audio_queue.put(frame)" in sync
+
+
+def test_pipecat_interruption_worker_frame_becomes_an_interruption():
+    import pipecat.pipeline.worker as worker_module
+    from pipecat.frames.frames import InterruptionWorkerFrame, WorkerSystemFrame
+
+    source = getsource(worker_module)
+    assert "elif isinstance(frame, InterruptionWorkerFrame):" in source
+    assert "await self._pipeline.queue_frame(InterruptionFrame())" in source
+    assert issubclass(InterruptionWorkerFrame, WorkerSystemFrame)

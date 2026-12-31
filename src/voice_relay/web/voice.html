@@ -453,6 +453,7 @@ function earsStartAudioPoll() {
     earsNote("ears-audio-poll", "", earsAudioDetail());
   }, 1000);
 }
+let earsEnabled = false, earsOut = false;
 let earsMediaState;
 function earsMediaStateChange(value) {
   try {
@@ -471,8 +472,13 @@ function earsSetup() {
       if (!navigator.mediaSession?.setActionHandler) { earsMissing("mediaSession"); break; }
       navigator.mediaSession.setActionHandler(action, () => {
         earsNote(`ears-mediasession-${action}`);
-        if (action === "pause") audio.pause();
-        if (action === "play") ensureAudioPlaying("mediasession");
+        if (action === "play") {
+          ensureAudioPlaying("mediasession");
+          if (earsEnabled && earsOut) desktopApi("/desktop/hold", { off: true }).catch(() => {});
+        } else if (action === "pause" || earsEnabled) {
+          audio.pause();
+          if (earsEnabled) desktopApi("/desktop/hold", { ears: "out" }).then(({ held }) => { if (held) { earsOut = true; show(); } }).catch(() => {});
+        }
       });
     } catch { earsMissing(`mediaSession.${action}`); }
   }
@@ -994,7 +1000,7 @@ function show(phase) {
   }[now];
   $("mic").dataset.state = now;
   $("mic").setAttribute("aria-label", label);
-  $("status").textContent = status;
+  $("status").textContent = connected && earsOut ? "Paused — earbuds out" : status;
   if (now !== "off") $("hint").textContent = hint;
 }
 
@@ -1329,6 +1335,14 @@ function renderSessions(sessions) {
 async function poll() {
   try {
     const now = await desktopApi("/desktop/state");
+    earsEnabled = !!now.ears?.enabled;
+    const wasOut = earsOut;
+    earsOut = !!now.ears?.out;
+    if (wasOut && !earsOut) ensureAudioPlaying("ears-in");
+    if (wasOut !== earsOut) {
+      earsNote("ears-hold", earsOut ? "out" : "in");
+      show();
+    }
     const serverPause = now.prefs?.pause;
     if (typeof serverPause === "number" && serverPause !== pause) {
       pause = serverPause;

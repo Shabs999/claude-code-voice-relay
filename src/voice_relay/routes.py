@@ -266,6 +266,7 @@ def mount(
                 "voice": bridge.voice(),
                 "muted": microphone.muted,
                 "held": bridge.held(),
+                "ears": {"enabled": bridge.ears_enabled, "out": bridge.ears},
                 "held_until": (time.time() + bridge._hold_until - time.monotonic()
                                if bridge._hold_until not in (None, float("inf")) else None),
                 "prefs": {
@@ -334,6 +335,8 @@ def mount(
         if not isinstance(muted, bool):
             raise HTTPException(400, "muted: expected true or false")
         microphone.muted = muted
+        if not muted:
+            bridge.ears_in("unmute")
         return Response(status_code=204)
 
     @app.post("/desktop/say")
@@ -511,7 +514,12 @@ def mount(
         authorize(request)
         body = await _body(request)
         try:
-            if body.get("off") is True:
+            if body.get("ears") == "out":
+                if not bridge.ears_enabled:
+                    raise HTTPException(400, "ears: not enabled")
+                held = await bridge.ears_out()
+                message = "holding until the earbuds are back" if held else "no voice page"
+            elif body.get("off") is True:
                 released = await bridge.release()
                 message = "released, catch-up coming" if released else "nothing was held"
             else:
