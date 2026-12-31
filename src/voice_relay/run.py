@@ -36,6 +36,8 @@ PREFS = routes.Prefs()
 
 def configure_wake(current: settings.Settings) -> None:
     WAKE.seconds = current.wake_seconds
+    if not current.wake:
+        WAKE.set_by_voice = False
     if not WAKE.set_by_voice:
         WAKE.enabled = current.wake
     BRIDGE.wake = WAKE if current.wake else None

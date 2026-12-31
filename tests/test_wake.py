@@ -418,6 +418,45 @@ def test_flag_off_leaves_the_bridge_without_a_wake_object(wake_config):
     assert run.WAKE.enabled is False
 
 
+def test_flag_off_clears_voice_override(wake_config):
+    run = wake_config
+    run.WAKE.set_by_voice = True
+    run.WAKE.enabled = True
+    run.configure_wake(SimpleNamespace(wake=False, wake_seconds=20.0))
+    assert run.BRIDGE.wake is None
+    assert not run.WAKE.enabled
+    assert not run.WAKE.set_by_voice
+
+    run.configure_wake(SimpleNamespace(wake=True, wake_seconds=20.0))
+    assert run.BRIDGE.wake is run.WAKE
+    assert run.WAKE.enabled
+
+
+async def test_stderr_filters_room_speech_after_flag_flip(monkeypatch):
+    from fastapi import FastAPI
+
+    from voice_relay import telegram
+
+    bridge = Bridge(interval=0)
+    assert bridge.wake is None
+    app = FastAPI()
+    monkeypatch.setattr(desktop, "_tray", lambda port: None)
+    monkeypatch.setattr(telegram, "Door", lambda bridge: None)
+    monkeypatch.setattr(desktop, "logging", Mock())
+    sinks = {desktop.sys.stderr: lambda record: True}  # Runner's initial sink
+    monkeypatch.setattr(desktop, "logger", Mock(
+        remove=sinks.clear,
+        add=lambda sink, **kwargs: sinks.update({sink: kwargs["filter"]}),
+    ))
+    desktop.lifespan(app, port=0, active=lambda: True, bridge=bridge)
+    record = dict(name="pipecat.services.whisper.base_stt", message="Transcription: room")
+    async with app.router.lifespan_context(app):
+        assert sinks[desktop.sys.stderr](record)
+        strategy(bridge)
+        assert bridge.wake.enabled and not bridge.wake.awake
+        assert not sinks[desktop.sys.stderr](record)
+
+
 async def test_state_with_the_flag_off_matches_the_rc_page_state(wake_config, monkeypatch):
     from pathlib import Path
 
