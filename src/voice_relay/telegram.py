@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,7 +25,7 @@ from .feed import (
     _safe_name,
     detect_options,
     save_inbox_file,
-    spoken_part,
+    voice_note_text,
 )
 from .record import clock
 from .sessions import Session, key, mentioned
@@ -109,7 +110,7 @@ class OpenAIAPI(Protocol):
 class HttpxOpenAI:
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(timeout=120.0)
-        self.calls: list[tuple[str, dict]] = []
+        self.calls: deque[tuple[str, dict]] = deque(maxlen=50)
 
     async def transcribe(self, audio: bytes, *, model: str, key: str) -> str:
         self.calls.append(("transcribe", {"model": model}))
@@ -219,9 +220,17 @@ class MapStore:
             for key in keys[: len(self.messages) - MAP_ENTRIES]:
                 del self.messages[key]
         now = time.time()
-        expired = [k for k, v in self.pending.items() if now - v.get("at", 0) > PENDING_SECONDS]
+        expired = [k for k, v in self.pending.items()
+                   if v.get("kind") != "opt" and now - v.get("at", 0) > PENDING_SECONDS]
         for key in expired:
             del self.pending[key]
+
+    def supersede_options(self, name: str, keep: str | None = None) -> bool:
+        before = len(self.pending)
+        for token, record in list(self.pending.items()):
+            if token != keep and record.get("kind") == "opt" and record.get("session") == name:
+                del self.pending[token]
+        return len(self.pending) != before
 
     def remember_message(
         self, message_id: int, *, session: str, text: str, wall: float | None = None
@@ -238,10 +247,10 @@ class MapStore:
 
     def queue_dnd(self, item: dict[str, Any]) -> None:
         self.dnd_queue.append(item)
-        dropped = 0
-        while len(self.dnd_queue) > DND_QUEUE_MAX:
-            self.dnd_queue.pop(0)
-            dropped += 1
+        regular = [i for i, entry in enumerate(self.dnd_queue) if not entry.get("failed")]
+        dropped = max(0, len(regular) - DND_QUEUE_MAX)
+        for index in reversed(regular[:dropped]):
+            self.dnd_queue.pop(index)
         if dropped:
             self.dnd_dropped += dropped
             logger.info("telegram: dnd queue dropped {} oldest", dropped)
@@ -268,6 +277,20 @@ def escape_html(text: str) -> str:
     return html.escape(text, quote=False)
 
 
+def _sent_text(name: str, sent: bool | str) -> str:
+    hint = " (busy, will read it after the current step)" if sent == "busy" else ""
+    return f"Sent to {name}{hint}."
+
+
+def _waiting_text(name: str, action: str, *, when: str = "") -> str:
+    prefix = f"<b>{escape_html(name)}</b>" + (f" ({when})" if when else "")
+    for marker in ("run a command: ", "Bash "):
+        if action.startswith(marker):
+            command = escape_html(action.removeprefix(marker))
+            return f"{prefix} wants to run a command\n<code>{command}</code>"
+    return f"{prefix} is waiting on you: {escape_html(action)}"
+
+
 def markdown_html(text: str) -> str:
     """Render a conservative Markdown subset; protected spans are never reparsed."""
     protected: list[str] = []
@@ -282,6 +305,7 @@ def markdown_html(text: str) -> str:
     text = re.sub(r"`([^`\n]+)`", lambda m: protect("<code>" + m[1] + "</code>"), text)
     text = re.sub(r"\[([^]\n]+)\]\((https?://[^\s)]+)\)", lambda m: protect(
         '<a href="' + m[2].replace('"', '&quot;') + '">' + m[1] + '</a>'), text)
+    text = re.sub(r"https?://\S+", lambda m: protect(m[0]), text, flags=re.I)
     for marker in (r"\*\*", "__"):
         text = re.sub(marker + r"(?=\S)(.+?)(?<=\S)" + marker,
                       lambda m: protect("<b>" + m[1] + "</b>"), text)
@@ -407,6 +431,7 @@ class Door:
     _foreign: set[int] = field(default_factory=set)
     _token_present: bool = False
     _album_buf: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    _album_routes: dict[str, tuple[float, str]] = field(default_factory=dict)
     _album_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     _stt_model: str = DEFAULT_STT_MODEL
     _html_failure_logged: bool = False
@@ -576,10 +601,7 @@ class Door:
             if self._dnd_active() or self._delivery_backlogged():
                 self.map.queue_dnd(queued)
                 return
-            text = (
-                f"<b>{escape_html(session.name)}</b> is waiting on you: "
-                f"{escape_html(action)}"
-            )
+            text = _waiting_text(session.name, action)
             if await self._send(text, session=session.name) is None:
                 self._queue_failed_delivery(queued)
 
@@ -692,6 +714,8 @@ class Door:
         copy = (self._mirror(session.name) == "all" or origin.startswith("telegram")
                 or bool(detect_options(text)) or waiting)
         if not copy:
+            if self.map and self.map.supersede_options(session.name):
+                self.map.save()
             logger.info("telegram: skipped answer from {} (origin={})", session.name, origin or "none")
             return
         await self._enqueue_delivery(("answer", session, text))
@@ -727,6 +751,7 @@ class Door:
         key_index = self._keyboard_chunk_index(
             chunks, [row[0]["text"] for row in keyboard] if keyboard else [],
         )
+        choice_id = None
         last_id: int | None = None
         for index, chunk in enumerate(chunks):
             reply_markup = None
@@ -745,6 +770,8 @@ class Door:
                 header + "\n" + chunk, reply_markup=reply_markup, session=name,
             )
             if message_id is None:
+                if index == key_index and choice_id:
+                    self.map.pending.pop(choice_id, None)
                 failed_item: dict[str, Any] = {
                     "kind": "answer",
                     "session": name,
@@ -761,6 +788,8 @@ class Door:
                     in_place_queue_item.update(failed_item)
                     self.map.save()
                 return False
+            if index == 0 and not no_keyboard:
+                self.map.supersede_options(name, choice_id)
             last_id = message_id
             self.map.remember_message(last_id, session=name, text=body, wall=wall)
         if last_id is not None:
@@ -814,6 +843,8 @@ class Door:
             ]}
         last_id = await self._send(body, reply_markup=reply_markup, session=name)
         if last_id is None:
+            if keyboard:
+                self.map.pending.pop(choice_id, None)
             if queue_on_failure:
                 self._queue_failed_delivery({
                     "kind": "update",
@@ -825,6 +856,8 @@ class Door:
                     "time": clock(wall or time.time()),
                 })
             return False
+        if keyboard:
+            self.map.supersede_options(name, choice_id)
         self.map.remember_message(last_id, session=name, text=spoken_source, wall=wall)
         await self._voice_reply(name, spoken_source, reply_to=last_id)
         return True
@@ -934,7 +967,7 @@ class Door:
             return None
 
     async def _voice_reply(self, session_name: str, body: str, *, reply_to: int) -> None:
-        spoken = spoken_part(body)
+        spoken = voice_note_text(body)
         if not spoken or self.openai is None:
             return
         env = settings.environment()
@@ -1007,15 +1040,27 @@ class Door:
             return
         ordered = queue
         lines = ["While you were away:"]
+        dropped = self.map.dnd_dropped
+        if dropped:
+            noun = "item was" if dropped == 1 else "items were"
+            lines.append(f"{dropped} earlier {noun} dropped.")
         for item in ordered:
             name = escape_html(str(item.get("session", "")))
             when = escape_html(str(item.get("time", "")))
             raw = str(item.get("text", "")).replace("\r\n", "\n")
+            if item.get("kind") == "waiting":
+                lines.append(_waiting_text(str(item.get("session", "")), raw, when=when))
+                continue
             snippet = markdown_html(raw if len(raw) <= DND_SUMMARY else raw[:DND_SUMMARY] + "…")
             lines.append(f"<b>{name}</b> ({when}): {snippet}")
         for chunk in split_outbound("\n".join(lines)):
-            await self._send(chunk)
-        for item in ordered:
+            if await self._send(chunk) is not None and dropped:
+                self.map.dnd_dropped = 0
+                self.map.save()
+            dropped = 0
+        for index, item in enumerate(ordered):
+            if index:
+                await asyncio.sleep(1.1)
             kind = item.get("kind")
             name = str(item.get("session", ""))
             session = next(
@@ -1023,10 +1068,7 @@ class Door:
             )
             ok = True
             if kind == "waiting":
-                text = (
-                    f"<b>{escape_html(name)}</b> is waiting on you: "
-                    f"{escape_html(str(item.get('text', '')))}"
-                )
+                text = _waiting_text(name, str(item.get("text", "")))
                 ok = (await self._send(text, session=name)) is not None
             elif kind == "answer":
                 outbound = item.get("outbound_chunks")
@@ -1056,6 +1098,8 @@ class Door:
             else:
                 continue
             if not ok:
+                item["failed"] = True
+                self.map.save()
                 remaining = len(self.map.dnd_queue)
                 await self._send(
                     f"{remaining} items are still queued; they will be retried.",
@@ -1080,10 +1124,7 @@ class Door:
                 self._backoff = BACKOFF_MIN
                 updates = result if isinstance(result, list) else []
                 for update in updates:
-                    try:
-                        await self._dispatch(update)
-                    except Exception as error:
-                        await self._message_error(error)
+                    await self._dispatch(update)
 
             except asyncio.CancelledError:
                 raise
@@ -1102,18 +1143,24 @@ class Door:
             logger.warning("telegram: error notification failed: {}", type(notify_error).__name__)
 
     async def _dispatch(self, update: dict[str, Any]) -> None:
-        if self.map is not None and "update_id" in update:
-            update_id = int(update["update_id"])
-            if update_id < self.map.offset:
-                return
+        update_id = int(update["update_id"]) if "update_id" in update else None
+        if self.map is not None and update_id is not None and update_id < self.map.offset:
+            return
+        try:
+            await self._handle_update(update)
+        except Exception as error:
+            await self._message_error(error)
+        if self.map is not None and update_id is not None:
             self.map.offset = update_id + 1
             self.map.save()
+
+    async def _handle_update(self, update: dict[str, Any]) -> None:
         if update.get("my_chat_member"):
             return
         if "callback_query" in update:
             await self._callback(update["callback_query"])
             return
-        message = update.get("message") or update.get("edited_message")
+        message = update.get("message")
         if not isinstance(message, dict):
             return
         chat = message.get("chat") or {}
@@ -1143,8 +1190,9 @@ class Door:
             if group is not None:
                 key = str(group)
                 self._album_buf.setdefault(key, []).append(message)
-                if key not in self._album_tasks:
-                    self._album_tasks[key] = asyncio.create_task(self._flush_album(key))
+                if key in self._album_tasks:
+                    self._album_tasks[key].cancel()
+                self._album_tasks[key] = asyncio.create_task(self._flush_album(key))
                 return
             await self._inbound_media([message])
             return
@@ -1261,7 +1309,17 @@ class Door:
     async def _inbound_media(self, messages: list[dict[str, Any]]) -> None:
         caption = self._media_caption(messages)
         lead = messages[0]
-        session = self._route(caption, lead)
+        group = lead.get("media_group_id")
+        if group is not None:
+            now = time.monotonic()
+            self._album_routes = {k: v for k, v in self._album_routes.items() if v[0] > now}
+        route = self._album_routes.get(str(group)) if group is not None else None
+        if route:
+            name = route[1]
+            session = next((s for s in self.bridge.sessions.all() if s.name == name),
+                           f"unlinked:{name}")
+        else:
+            session = self._route(caption, lead)
         if session == "pending":
             await self._offer_projects(caption, lead, media_messages=messages)
             return
@@ -1275,6 +1333,8 @@ class Door:
                 return
             await self._send(session, reply_to=lead.get("message_id"))
             return
+        if group is not None:
+            self._album_routes[str(group)] = (time.monotonic() + 60, session.name)
         saved = await self._save_attachments(session, messages)
         if saved is None:
             await self._send(
@@ -1299,15 +1359,17 @@ class Door:
                 else f"({count} files could not be downloaded: {names})"
             )
             body += "\n" + note
-        if not await self.bridge.send_task_direct(session, body, text=caption, door="telegram",
-                                                  attachments=tuple(saved.paths)):
+        sent = await self.bridge.send_task_direct(
+            session, body, text=caption, door="telegram", attachments=tuple(saved.paths),
+        )
+        if not sent:
             await self._send(
                 f"{escape_html(session.name)} is not linked right now.",
                 reply_to=lead.get("message_id"),
             )
             return
         await self._send(
-            f"Sent to {escape_html(session.name)}.", reply_to=lead.get("message_id"),
+            _sent_text(escape_html(session.name), sent), reply_to=lead.get("message_id"),
             session=session.name,
         )
 
@@ -1386,8 +1448,10 @@ class Door:
         body = self._build_body(
             text, message, channel=channel, attachments=attachments,
         )
-        if not await self.bridge.send_task_direct(session, body, text=text, door=channel.lower(),
-                                                  attachments=attachments):
+        sent = await self.bridge.send_task_direct(
+            session, body, text=text, door=channel.lower(), attachments=attachments,
+        )
+        if not sent:
             await self._send(
                 f"{escape_html(session.name)} is not linked right now.",
                 reply_to=message.get("message_id"),
@@ -1396,7 +1460,7 @@ class Door:
         if heard_id is not None and self.map is not None:
             self.map.remember_message(heard_id, session=session.name, text=f"Heard: {text}")
         await self._send(
-            f"Sent to {escape_html(session.name)}.", reply_to=message.get("message_id"),
+            _sent_text(escape_html(session.name), sent), reply_to=message.get("message_id"),
             session=session.name,
         )
 
@@ -1497,6 +1561,8 @@ class Door:
         assert self.map is not None
         pending_id = secrets.token_hex(4)
         choices = [session.name for session in self.bridge.sessions.live()]
+        offline = [escape_html(s.name) for s in self.bridge.sessions.all() if s.name not in choices]
+        hint = "\nOffline: " + ", ".join(offline) if offline else ""
         self.map.pending[pending_id] = {
             "kind": "pick", "choices": choices,
             "heard_id": heard_id,
@@ -1515,11 +1581,11 @@ class Door:
         ]
         if not keyboard:
             await self._send(
-                "No projects are linked right now.", reply_to=message.get("message_id")
+                "No projects are linked right now." + hint, reply_to=message.get("message_id")
             )
             return
         await self._send(
-            "Which project?",
+            "Which project?" + hint,
             reply_to=message.get("message_id"),
             reply_markup={"inline_keyboard": keyboard},
         )
@@ -1553,7 +1619,7 @@ class Door:
         pending = self.map.pending.get(parts[1]) if len(parts) == 3 else None
         name = None
         if (pending is not None and pending.get("kind") == kind
-                and time.time() - pending.get("at", 0) <= PENDING_SECONDS):
+                and (kind == "opt" or time.time() - pending.get("at", 0) <= PENDING_SECONDS)):
             if kind == "pick":
                 index = parts[2]
                 choices = pending.get("choices", [])
@@ -1564,8 +1630,10 @@ class Door:
         if name is None:
             await self._reply(
                 "answerCallbackQuery", callback_query_id=query["id"],
-                text="That choice expired.",
+                text="Please reply with the number." if kind == "opt" else "That choice expired.",
             )
+            if kind == "opt":
+                await self._remove_buttons(query)
             return
         found = next((s for s in self.bridge.sessions.all() if s.name == name), None)
         if found is None:
@@ -1573,13 +1641,14 @@ class Door:
                 "answerCallbackQuery", callback_query_id=query["id"], text="Not linked.",
             )
             return
-        self.map.pending.pop(parts[1])
-        self.map.save()
         if kind == "pick":
             media = pending.get("media_messages") or []
             attachments = list(pending.get("attachments") or [])
             channel = str(pending.get("channel") or "Telegram")
             if media:
+                group = media[0].get("media_group_id")
+                if group is not None:
+                    self._album_routes[str(group)] = (time.monotonic() + 60, found.name)
                 saved = await self._save_attachments(found, media)
                 if saved is None:
                     await self._reply(
@@ -1603,14 +1672,21 @@ class Door:
             door=channel.lower() if pending.get("text") else "telegram option",
             attachments=tuple(attachments) if kind == "pick" else (),
         )
+        if sent:
+            self.map.pending.pop(parts[1], None)
+            self.map.save()
         if sent and pending.get("heard_id") is not None:
             self.map.remember_message(
                 pending["heard_id"], session=found.name, text=f"Heard: {pending['text']}",
             )
         await self._reply(
             "answerCallbackQuery", callback_query_id=query["id"],
-            text=f"Sent to {found.name}." if sent else f"{found.name} is not linked right now.",
+            text=_sent_text(found.name, sent) if sent else f"{found.name} is not linked right now.",
         )
+        if sent:
+            await self._remove_buttons(query)
+
+    async def _remove_buttons(self, query: dict[str, Any]) -> None:
         message = query.get("message") or {}
         if message.get("message_id") and message.get("chat", {}).get("id"):
             await self._reply(

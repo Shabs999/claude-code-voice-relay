@@ -1120,6 +1120,10 @@ class Bridge:
         session.asked_door = door
         if door.startswith("telegram"):
             session.telegram_asks += 1
+            preview = " ".join((asked or message).split()[:6])[:80]
+            if re.search(r"(?i)token|passw|bearer|secret|api.?key|sk-|\d+:[\w-]{15,}", preview):
+                preview = "[redacted]"
+            logger.info("door={} project={} task={}", door, session.name, preview)
         session.reminded = False
         session.send(TASK, message)
         self.feed.record_you(session, message if asked is None else asked, door, attachments)
@@ -1157,11 +1161,11 @@ class Bridge:
     async def send_task_direct(
         self, session: Session, message: str, *, text: str | None = None,
         door: str = "voice page option", attachments: tuple[str, ...] = (),
-    ) -> bool:
+    ) -> bool | str:
         if session not in self.sessions.live():
             return False
-        self._dispatch_task(session, message, asked=text, door=door, attachments=attachments)
-        return True
+        busy = self._dispatch_task(session, message, asked=text, door=door, attachments=attachments)
+        return "busy" if busy and door.startswith("telegram") else True
 
     async def replay_feed(self, event_id: int) -> str | None:
         """Speak a feed event again; None on success, or an error token."""

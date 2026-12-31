@@ -178,7 +178,13 @@ export const register: Register = (on, options) => {
   on('classic.PermissionRequest', async ($, e, next) => {
     const decided = await next(e)
     if (link.on && e.agent_id === undefined && decided.decision === undefined) {
-      void call($, link, '/claude/waiting', { action: `${e.tool_name} ${target(e.tool_input)}`.trim() }).catch(() => undefined)
+      const command = (e.tool_input as { command?: unknown } | null)?.command
+      const detail = target(e.tool_input)
+      const line = typeof command === 'string' ? command.split('\n')[0] : undefined
+      const action = line !== undefined
+        ? `run a command: ${line.length > 200 ? line.slice(0, 200) + '…' : line}`
+        : `approve an action ${detail}`.trim()
+      void call($, link, '/claude/waiting', { action }).catch(() => undefined)
     }
     return decided
   })
