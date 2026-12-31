@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass
 
 from loguru import logger
@@ -22,7 +23,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-from .gate import event_for
+from .gate import Event, event_for
 from .record import FILLER_PATTERN
 
 LONG_CHARS = 300  # a preamble is shorter, a long answer streams after this
@@ -49,43 +50,89 @@ class ProjectSpeakFrame(TTSSpeakFrame):
     delivery: int = 0
 
 
-class Synth(FrameProcessor):
-    """Count serialized PCM audio before the transport, attributed by the next stop."""
-
+class _Bucket(FrameProcessor):
     def __init__(self, bridge, epoch: int | None = None) -> None:
         super().__init__()
         self._bridge = bridge
         self._epoch = epoch
         self._seconds = 0.0
 
+    def _count(self, frame: TTSAudioRawFrame) -> None:
+        self._seconds += len(frame.audio) / (2 * frame.num_channels * frame.sample_rate)
+
+
+class Synth(_Bucket):
+    """Keep context boundaries intact before the transport strips audio IDs."""
+
+    def __init__(self, bridge, epoch: int | None = None) -> None:
+        super().__init__(bridge, epoch)
+        self._open: str | None = None
+        self._closed: deque[str] = deque(maxlen=8)
+
+    def _reset(self) -> None:
+        self._open = None
+        self._seconds = 0.0
+
+    async def _close(self) -> None:
+        assert self._open is not None
+        logger.warning("tts context {} ended without a stop frame; closing it unheard", self._open)
+        self._bridge.audio_produced(self._open, self._seconds)
+        self._bridge.synthesis_failed(self._open, "no stop frame")
+        self._closed.append(self._open)
+        await self.push_frame(TTSStoppedFrame(context_id=self._open))
+        self._reset()
+
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if direction is FrameDirection.DOWNSTREAM:
             if isinstance(frame, TTSAudioRawFrame):
-                self._seconds += len(frame.audio) / (2 * frame.num_channels * frame.sample_rate)
-            if self._bridge.live(self._epoch):
-                self._observe(frame)
+                if frame.context_id is not None:
+                    if self._open is not None and self._open != frame.context_id:
+                        await self._close()
+                    self._open = frame.context_id
+                self._count(frame)
+            elif isinstance(frame, TTSStoppedFrame):
+                ctx = frame.context_id
+                if ctx in self._closed:
+                    logger.debug("ignoring late stop for closed tts context {}", ctx)
+                    return
+                if self._open is not None and self._open != ctx:
+                    await self._close()
+                self._bridge.audio_produced(ctx, self._seconds if self._open == ctx else 0.0)
+                self._reset()
+            elif isinstance(frame, InterruptionFrame):
+                self._reset()
+        await self.push_frame(frame, direction)
+
+
+class Tap(_Bucket):
+    """After re-chunking, only successful writes arrive. Audio has no context ID."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if direction is FrameDirection.DOWNSTREAM:
+            if isinstance(frame, TTSAudioRawFrame):
+                self._count(frame)
+            self._observe(frame)
             if isinstance(frame, (InterruptionFrame, TTSStoppedFrame)):
                 self._seconds = 0.0
         await self.push_frame(frame, direction)
 
     def _observe(self, frame: Frame) -> None:
-        if isinstance(frame, TTSStoppedFrame):
-            self._bridge.audio_produced(frame.context_id, self._seconds)
-
-
-class Tap(Synth):
-    """After re-chunking, only successful writes arrive. Audio has no context ID."""
-
-    def _observe(self, frame: Frame) -> None:
         found = event_for(frame)
         if found is not None:
-            self._bridge.gate.on(found[0], self._epoch, found[1])
+            event, ctx = found
+            if event is Event.OPERATOR_STARTED:
+                self._bridge.operator_started(self._epoch)
+            elif event is Event.OPERATOR_STOPPED:
+                self._bridge.operator_stopped(self._epoch)
+            elif self._bridge.live(self._epoch):
+                self._bridge.gate.on(event, self._epoch, ctx)
         if isinstance(frame, TTSStoppedFrame):
             self._bridge.audio_written(frame.context_id, self._seconds)
-            self._bridge.speech_completed(frame.context_id)
+            self._bridge.speech_completed(frame.context_id, epoch=self._epoch)
         elif isinstance(frame, InterruptionFrame):
-            self._bridge.speech_interrupted()
+            self._bridge.speech_interrupted(epoch=self._epoch)
 
 
 class Preamble(FrameProcessor):

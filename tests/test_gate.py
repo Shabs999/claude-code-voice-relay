@@ -401,3 +401,25 @@ def test_text_before_the_start_reaches_the_tap_counts_once(clock):
     assert g._open_responses == 1
     g.on(Event.RESPONSE_ENDED)
     assert g.state is State.SETTLING
+
+
+def test_pipecat_output_chunk_is_forty_ms():
+    from pipecat.transports.base_transport import TransportParams
+
+    assert TransportParams().audio_out_10ms_chunks == 4
+
+
+def test_pipecat_audio_context_items_carry_errors_and_stops():
+    assert "isinstance(item, ErrorFrame)" in getsource(TTSService._push_audio_context_item)
+    assert "TTSStoppedFrame(context_id=context_id)" in getsource(TTSService._end_audio_context)
+
+
+def test_pipecat_tts_audio_carries_context_and_transport_takes_any_stop():
+    from pipecat.frames.frames import TTSAudioRawFrame
+
+    assert "context_id" in TTSAudioRawFrame.__dataclass_fields__
+    assert "await self.push_frame(item)" in getsource(TTSService._push_audio_context_item)
+    assert "await self._handle_frame(frame)" in getsource(BaseOutputTransport.process_frame)
+    route = getsource(BaseOutputTransport._handle_frame)
+    assert ("elif isinstance(frame, TTSStoppedFrame):\n"
+            "            await sender.handle_tts_stopped(frame)") in route

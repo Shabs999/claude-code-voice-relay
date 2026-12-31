@@ -266,3 +266,14 @@ async def test_untracked_speech_never_enters_the_ledger():
     b, w = await voiced("s")
     assert await b.deliver(Speech("note", "hello"))
     assert type(w.frames[-1]) is TTSSpeakFrame and not b._ledger
+
+
+async def test_promotion_note_is_spoken_under_hold():
+    b, w = await voiced("s")
+    await b.hold(None)
+    n = Worker()
+    b.attach(n)
+    b.detach(n)
+    await b.drain_background()
+    await spoken(b)
+    assert texts(w) == ["This page has the voice link now."] and not b._queue

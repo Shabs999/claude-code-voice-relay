@@ -279,7 +279,8 @@ async def test_live_page_leaving_promotes_the_newest_remaining_page():
     assert b._worker is old and b.gate.epoch == j and b.live(j)
     await b.drain_background()
     await spoken(b)
-    assert len(texts(old)) == 1 and "promoted" in texts(old)[0]
+    note, briefing = texts(old)
+    assert note == "This page has the voice link now." and "promoted" in briefing
 
 
 async def test_only_remaining_page_becomes_live():
@@ -289,3 +290,58 @@ async def test_only_remaining_page_becomes_live():
     b.attach(n, j)
     b.detach(n)
     assert b.attach(Worker(), i) is True and b.gate.epoch == i
+
+
+async def test_promotion_keeps_the_operator_turn(monkeypatch):
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 0.02)
+    b, w = await voiced("s")
+    b.operator_pause = 0
+    old = b.gate.epoch
+    n = Worker()
+    b.attach(n)
+    b.operator_started(old)
+    b._remember("answer", "s", "A")
+    b.detach(n)
+    assert b.gate.epoch == old and not b.gate.may_speak()
+    await b.drain_background()
+    await asyncio.sleep(0)
+    assert texts(w) == []
+    b.operator_stopped(old)
+    await asyncio.wait_for(spoken(b), 0.5)
+    assert "While you were away" in texts(w)[-1] and "A" in texts(w)[-1]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 4.0)
+    return now
+
+
+async def test_promotion_starts_in_the_reply_window(clock):
+    b, _ = await voiced("s")
+    old = b.gate.epoch
+    n = Worker()
+    b.attach(n)
+    b.operator_started(old)
+    b.operator_stopped(old)
+    b.detach(n)
+    assert b.gate.state is State.REPLY_WINDOW and not b.gate.may_speak()
+    clock[0] += b.operator_pause + gate_module.REPLY_SECONDS
+    assert b.gate.may_speak()
+    await b.drain_background()
+    await spoken(b)
+
+
+async def test_promotion_note_speaks_before_a_queued_briefing():
+    b, _ = await voiced("s")
+    n = Worker()
+    b.attach(n)
+    b.gate.on(Event.RESPONSE_STARTED)
+    b._remember("answer", "s", "A")
+    await b.replay()
+    b.detach(n)
+    assert b._queue[0].kind == "note"
+    await b.drain_background()
+    await spoken(b)

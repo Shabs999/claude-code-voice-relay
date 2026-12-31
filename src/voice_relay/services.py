@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import ErrorFrame
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregatorParams,
     LLMUserAggregatorParams,
@@ -167,15 +168,30 @@ def watch_speech(tts: TTSService, bridge: Any, epoch: int | None = None) -> TTSS
     async def _on_tts_request(service: TTSService, context_id: str, text: str) -> None:
         if bridge.live(epoch):
             bridge.gate.on(Event.TTS_REQUESTED, epoch, context_id)
-            if current is not None:
-                bridge.speech_requested(current, context_id)
+        bridge.context_requested(context_id, epoch)
+        if current is not None:
+            bridge.speech_requested(current, context_id, epoch)
 
     interrupted = tts.on_audio_context_interrupted
 
     async def on_audio_context_interrupted(context_id: str) -> None:
         await interrupted(context_id)
-        if bridge.live(epoch):
-            bridge.speech_interrupted(context_id)
+        bridge.speech_interrupted(context_id, epoch)
+
+    push_item = tts._push_audio_context_item
+    push_error = tts.push_error_frame
+
+    async def push_audio_context_item(context_id, item, playback):
+        if isinstance(item, ErrorFrame):
+            bridge.synthesis_failed(context_id, "tts error", epoch)
+        await push_item(context_id, item, playback)
+
+    async def push_error_frame(error, *args, **kwargs):
+        bridge.tts_error(epoch)
+        await push_error(error, *args, **kwargs)
+
+    tts._push_audio_context_item = push_audio_context_item  # type: ignore[method-assign]
+    tts.push_error_frame = push_error_frame  # type: ignore[method-assign]
 
     tts.on_audio_context_interrupted = on_audio_context_interrupted  # type: ignore[method-assign]
     return tts

@@ -56,14 +56,14 @@ async def voiced(*names: str) -> tuple[Bridge, Worker]:
     return bridge, worker
 
 
-def playback(bridge):
+def playback(bridge, epoch=None):
     from unittest.mock import AsyncMock
 
     from pipecat.processors.frame_processor import FrameDirection
 
     from voice_relay.processors import Tap
 
-    tap = Tap(bridge, bridge.gate.epoch)
+    tap = Tap(bridge, epoch if epoch is not None else bridge.gate.epoch)
     tap.push_frame = AsyncMock()
     tap._start_interruption = AsyncMock()
 
@@ -795,16 +795,18 @@ async def test_self_unlink_shared_and_offline(tmp_path, monkeypatch) -> None:
         task.cancel()
 
 
-async def confirm(bridge, worker, ctx, *, frame=None, produced=0.5, written=None):
+async def confirm(bridge, worker, ctx, *, frame=None, produced=None, written=None, epoch=None):
     from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
 
     from voice_relay.processors import ProjectSpeakFrame
 
     if frame is None:
         frame = next(f for f in reversed(worker.frames) if isinstance(f, ProjectSpeakFrame))
-    bridge.speech_requested(frame.delivery, ctx)
+    if produced is None:
+        produced = max(0.5, len(frame.text) / (15.0 * bridge.speed))
+    bridge.speech_requested(frame.delivery, ctx, epoch=epoch)
     bridge.audio_produced(ctx, produced)
-    send = playback(bridge)
+    send = playback(bridge, epoch)
     seconds = produced if written is None else written
     if seconds:
         await send(TTSAudioRawFrame(bytes(int(32000 * seconds)), 16000, 1))
@@ -833,7 +835,7 @@ async def test_old_page_detach_keeps_items_the_new_page_recovered(monkeypatch):
     n = Worker()
     b.attach(n)
     b.detach(w)
-    await b.replay()
+    await b.drain_background()
     await spoken(b)
     assert any("approve" in f.text for f in n.frames)
     assert not b._missed
@@ -939,10 +941,14 @@ async def test_reconnect_briefing_consumed_once_confirmed():
     b._remember("waiting", "s", "approve command")
     await b.replay()
     await spoken(b)
-    await confirm(b, w, "c")
+    await confirm(b, w, "c", produced=3.0)
+    second = Worker()
+    b.attach(second)
     b.detach(w)
+    await b.drain_background()
+    await spoken(b)
     assert not b._missed and not b._ledger
-    assert not (await reconnect(b)).frames
+    assert not second.frames
 
 
 async def test_reconnect_briefing_retained_when_unconfirmed():
@@ -950,7 +956,58 @@ async def test_reconnect_briefing_retained_when_unconfirmed():
     b._remember("waiting", "s", "approve command")
     await b.replay()
     await spoken(b)
+    second = Worker()
+    b.attach(second)
     b.detach(w)
-    assert len(b._missed) == 1
-    second = await reconnect(b)
+    await b.drain_background()
+    await spoken(b)
+    assert not b._missed and len(second.frames) == 1
     assert second.frames[0].text == w.frames[0].text
+
+
+async def test_old_page_dropping_after_the_new_briefing_rebriefs():
+    from test_replay_once import sent_answer, texts
+
+    b, w = await sent_answer()
+    n = Worker()
+    b.attach(n)
+    await b.replay()
+    await spoken(b)
+    assert texts(n) == []
+    b.detach(w)
+    await b.drain_background()
+    await spoken(b)
+    line, = texts(n)
+    assert "While you were away" in line and "A" in line and not b._missed
+
+
+async def test_obsolete_approval_does_not_return_after_a_newer_answer(monkeypatch):
+    b, _ = await voiced("s")
+    monkeypatch.setattr(bridge_module.time, "monotonic", lambda: 20)
+    b._remember("waiting", "s", "approve", at=10)
+    n = Worker()
+    b.attach(n)
+    await b.answer(b.sessions["s"], "done")
+    await spoken(b)
+    await confirm(b, n, "c")
+    b._remember("waiting", "s", "approve", at=10)
+    assert not b._missed
+
+
+async def test_dedupe_refreshes_the_timestamp():
+    b, _ = await voiced("s")
+    await b.hold(None)
+    for at, text in ((1, "X"), (3, "X"), (2, "Y")):
+        b._remember("answer", "s", text, at=at, wall=at + 10)
+    assert list(b._missed) == [(3, "answer", "s", "X", 13)]
+
+
+async def test_renewed_item_is_not_evicted_first():
+    b, _ = await voiced("s")
+    await b.hold(None)
+    for at in range(500):
+        b._remember("update-needs-you", "s", str(at), at=at)
+    b._remember("update-needs-you", "s", "0", at=500)
+    b._remember("update-needs-you", "s", "501", at=501)
+    items = [i[3] for i in b._missed]
+    assert len(items) == 500 and "0" in items and "1" not in items

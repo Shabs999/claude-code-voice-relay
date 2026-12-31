@@ -171,8 +171,8 @@ async def test_tap_forwards_playback_completion_and_interruption_to_replay_once(
     for frame in frames:
         await tap.process_frame(frame, FrameDirection.DOWNSTREAM)
     bridge.audio_written.assert_called_once_with("c1", 0.0)
-    bridge.speech_completed.assert_called_once_with("c1")
-    bridge.speech_interrupted.assert_called_once_with()
+    bridge.speech_completed.assert_called_once_with("c1", epoch=1)
+    bridge.speech_interrupted.assert_called_once_with(epoch=1)
     assert tap.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]
 
 
@@ -209,8 +209,9 @@ async def test_tap_maps_every_frame_and_passes_it_through():
     ]
     for frame in frames:
         await tap.process_frame(frame, FrameDirection.DOWNSTREAM)
+    bridge.operator_started.assert_called_once_with(1)
+    bridge.operator_stopped.assert_called_once_with(1)
     assert bridge.gate.on.call_args_list == [
-        call(Event.OPERATOR_STARTED, 1, None), call(Event.OPERATOR_STOPPED, 1, None),
         call(Event.RESPONSE_STARTED, 1, None), call(Event.TOOL_CALLED, 1, None),
         call(Event.TTS_STARTED, 1, "c"), call(Event.BOT_SPEAKING, 1, None),
         call(Event.BOT_SPEAKING, 1, None), call(Event.BOT_STOPPED, 1, None),
@@ -218,37 +219,15 @@ async def test_tap_maps_every_frame_and_passes_it_through():
         call(Event.INTERRUPTED, 1, None),
     ]
     assert tap.push_frame.await_args_list == [call(f, FrameDirection.DOWNSTREAM) for f in frames]
-    bridge.speech_completed.assert_called_once_with("c")
-    bridge.speech_interrupted.assert_called_once_with()
-
-
-async def test_tap_from_a_replaced_connection_is_ignored():
-    from pipecat.frames.frames import BotStartedSpeakingFrame, InterruptionFrame
-
-    from test_bridge import Worker, playback, voiced
-    from voice_relay.gate import State
-
-    bridge, _old = await voiced("s")
-    stale = playback(bridge)
-    new = Worker()
-    bridge.attach(new)
-    from voice_relay.bridge import Speech
-
-    await bridge.deliver(Speech("answer", "x", feed_id=1))
-    bridge.speech_requested(new.frames[-1].delivery, "x")
-    await stale(LLMFullResponseStartFrame(), BotStartedSpeakingFrame(), InterruptionFrame())
-    assert bridge.gate.state is State.IDLE
-    assert [d.context_id for d in bridge._ledger.values()] == ["x"]
-    assert bridge._queue == []
-    await playback(bridge)(LLMFullResponseStartFrame())
-    assert bridge.gate.state is State.DISPATCHER
-    bridge.detach(new)
+    bridge.speech_completed.assert_called_once_with("c", epoch=1)
+    bridge.speech_interrupted.assert_called_once_with(epoch=1)
 
 
 def test_run_wires_one_epoch_per_connection():
     from pathlib import Path
 
     source = (Path(__file__).parents[1] / "src/voice_relay/run.py").read_text()
+    assert "BRIDGE.speed = current.speed" in source
     assert "epoch = BRIDGE.gate.new_epoch()" in source
     assert "Tap(BRIDGE, epoch)" in source
     assert "BRIDGE.register(llm, epoch)" in source
@@ -367,10 +346,87 @@ async def test_synth_sums_produced_seconds_per_context():
     b, _ = await voiced("s")
     b.audio_produced = Mock()
     frames = [
-        TTSAudioRawFrame(bytes(16000), 16000, 1),
-        TTSAudioRawFrame(bytes(24000), 24000, 1),
+        TTSAudioRawFrame(bytes(16000), 16000, 1, context_id="x"),
+        TTSAudioRawFrame(bytes(24000), 24000, 1, context_id="x"),
         TTSStoppedFrame(context_id="x"),
     ]
     down, _ = await run_test(Synth(b, b.gate.epoch), frames_to_send=frames)
     assert down == frames
     b.audio_produced.assert_called_once_with("x", 1.0)
+
+
+async def synth_trace(*events):
+    from unittest.mock import Mock
+
+    from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
+
+    from voice_relay.processors import Synth
+
+    b = Mock()
+    frames = [
+        TTSAudioRawFrame(bytes(size), 24000, 1, context_id=ctx)
+        if size else TTSStoppedFrame(context_id=ctx)
+        for ctx, size in events
+    ]
+    down, _ = await run_test(Synth(b, 1), frames_to_send=frames)
+    return ([c.args for c in b.audio_produced.call_args_list],
+            [c.args for c in b.synthesis_failed.call_args_list],
+            [f"{type(f).__name__}:{f.context_id}" for f in down])
+
+
+async def test_missing_stop_closes_the_context_unheard():
+    assert await synth_trace(("x", 48000), ("y", 0)) == (
+        [("x", 1.0), ("y", 0.0)], [("x", "no stop frame")],
+        ["TTSAudioRawFrame:x", "TTSStoppedFrame:x", "TTSStoppedFrame:y"],
+    )
+
+
+async def test_new_context_audio_closes_the_open_one():
+    assert await synth_trace(("x", 24000), ("y", 24000), ("y", 0)) == (
+        [("x", 0.5), ("y", 0.5)], [("x", "no stop frame")],
+        ["TTSAudioRawFrame:x", "TTSStoppedFrame:x", "TTSAudioRawFrame:y", "TTSStoppedFrame:y"],
+    )
+
+
+async def test_late_stop_for_a_closed_context_is_swallowed():
+    events = (("x", 24000), ("y", 24000), ("y", 0))
+    assert await synth_trace(*events, ("x", 0)) == await synth_trace(*events)
+
+
+async def test_audio_without_context_joins_the_open_one():
+    produced, failed, _ = await synth_trace(("x", 24000), (None, 24000), ("x", 0))
+    assert produced == [("x", 1.0)] and not failed
+
+
+async def test_stale_tap_confirms_its_own_delivery_but_feeds_no_gate_event():
+    from unittest.mock import Mock
+
+    from pipecat.frames.frames import TTSStoppedFrame
+
+    from test_bridge import Worker, playback, voiced
+
+    b, _ = await voiced("s")
+    old = b.gate.epoch
+    send = playback(b)
+    b.attach(Worker())
+    b.gate.on = Mock()
+    b.speech_completed = Mock()
+    await send(TTSStoppedFrame(context_id="c"))
+    b.gate.on.assert_not_called()
+    b.speech_completed.assert_called_once_with("c", epoch=old)
+
+
+async def test_operator_speech_on_a_stale_page_is_recorded():
+    from pipecat.frames.frames import UserStartedSpeakingFrame, UserStoppedSpeakingFrame
+
+    from test_bridge import Worker, playback, voiced
+    from voice_relay.gate import State
+
+    b, _ = await voiced("s")
+    old = b.gate.epoch
+    send = playback(b)
+    b.attach(Worker())
+    await send(UserStartedSpeakingFrame())
+    assert old in b._talking_pages and b.gate.state is State.IDLE
+    await send(UserStoppedSpeakingFrame())
+    assert old not in b._talking_pages and b.gate.state is State.IDLE

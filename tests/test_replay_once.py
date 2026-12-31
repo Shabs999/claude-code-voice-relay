@@ -114,7 +114,7 @@ async def test_dispatcher_tts_ignored():
 async def test_watch_speech_forwards_interruption():
     bridge = module.Bridge(interval=0, linked_delay=3600)
     seen: list[str] = []
-    bridge.speech_interrupted = lambda context_id: seen.append(context_id)  # type: ignore[method-assign]
+    bridge.speech_interrupted = lambda context_id=None, epoch=None: seen.append(context_id)
     settings = OpenAITTSService.Settings(model="gpt-4o-mini-tts", voice="alloy")
     tts = OpenAITTSService(api_key="none", settings=settings)
     watch_speech(tts, bridge, bridge.gate.epoch)
@@ -138,7 +138,7 @@ async def test_three_cut_contexts_keep_their_order():
     bridge.detach(worker)
 
 
-async def test_unrequested_item_is_replayed_too():
+async def test_unrequested_item_stays_sent_through_a_cut():
     bridge, worker = await voiced("s")
     for answer in ("A", "B"):
         await bridge.answer(bridge.sessions["s"], answer)
@@ -146,9 +146,10 @@ async def test_unrequested_item_is_replayed_too():
     first = next(f for f in worker.frames if isinstance(f, TTSSpeakFrame))
     bridge.speech_requested(first.delivery, "a")
     bridge.speech_interrupted("a")
-    assert [item.text for item in bridge._queue] == ["A", "B"]
-    assert all(item.replayed for item in bridge._queue)
-    assert not bridge._ledger
+    assert [item.text for item in bridge._queue] == ["A"]
+    assert bridge._queue[0].replayed
+    sent, = bridge._ledger.values()
+    assert sent.text == "B" and sent.state == "sent"
     await spoken(bridge)
     bridge.detach(worker)
 
@@ -230,7 +231,7 @@ async def test_watch_speech_no_longer_wraps_completed():
     tts, _ = offline_tts(bridge)
     assert tts.on_audio_context_completed.__func__ is type(tts).on_audio_context_completed
     await tts.on_audio_context_interrupted("x")
-    bridge.speech_interrupted.assert_called_once_with("x")
+    bridge.speech_interrupted.assert_called_once_with("x", bridge.gate.epoch)
 
 
 async def test_tts_request_hook_runs_before_dispatch_returns():
@@ -245,7 +246,7 @@ async def test_tts_request_hook_runs_before_dispatch_returns():
     from voice_relay.processors import ProjectSpeakFrame
 
     stops = await synthesize_offline(bridge, [ProjectSpeakFrame("hello", delivery=17)])
-    bridge.speech_requested.assert_called_once_with(17, stops[0])
+    bridge.speech_requested.assert_called_once_with(17, stops[0], bridge.gate.epoch)
 
 
 async def test_real_tts_request_reaches_the_gate():
@@ -322,17 +323,17 @@ async def test_disconnect_mid_playback_returns_answer_to_catchup():
     assert len(texts(n)) == 1 and "A" in texts(n)[0]
 
 
-async def test_new_page_during_playback_returns_answer_to_catchup():
-    b, w = await voiced("s")
-    await b.answer(b.sessions["s"], "A")
-    await spoken(b)
+async def test_new_page_during_playback_leaves_the_answer_to_its_page():
+    b, w = await sent_answer()
+    old = b.gate.epoch
     b.speech_requested(w.frames[-1].delivery, "c")
-    n = Worker()
-    b.attach(n)
-    await b.replay()
+    b.attach(Worker())
+    d, = b._ledger.values()
+    assert d.epoch == old and not b._missed
     b.detach(w)
-    assert len(texts(n)) == 1 and "A" in texts(n)[0]
-    assert not b._missed
+    assert missed(b) == ["A"]
+    await b.drain_background()
+    await spoken(b)
 
 
 async def test_played_item_is_not_returned_to_catchup():
@@ -379,9 +380,9 @@ async def test_twenty_one_interrupted_answers_all_replay():
         await b.answer(b.sessions["s"], str(i))
     await spoken(b)
     assert len(texts(w)) == 21
-    first = next(f for f in w.frames if isinstance(f, TTSSpeakFrame))
-    b.speech_requested(first.delivery, "c")
-    b.speech_interrupted("c")
+    for i, f in enumerate(f for f in w.frames if isinstance(f, TTSSpeakFrame)):
+        b.speech_requested(f.delivery, f"c{i}")
+    b.speech_interrupted()
     assert len(b._queue) == 21
     assert any(item.text == "0" for item in b._queue)
 
@@ -476,9 +477,9 @@ async def test_two_hundred_and_one_cut_answers_all_replay():
     for i in range(201):
         await b.answer(b.sessions["s"], str(i))
     await spoken(b)
-    first = next(f for f in w.frames if isinstance(f, TTSSpeakFrame))
-    b.speech_requested(first.delivery, "c")
-    b.speech_interrupted("c")
+    for i, f in enumerate(f for f in w.frames if isinstance(f, TTSSpeakFrame)):
+        b.speech_requested(f.delivery, f"c{i}")
+    b.speech_interrupted()
     assert len(b._queue) == 201 and b._queue[0].text == "0"
     await spoken(b)
 
@@ -511,23 +512,11 @@ async def test_stop_without_audio_restores_the_item():
 
 
 async def test_short_written_audio_restores_the_item():
-    for written, expected in ((0.5, ["A"]), (1.8, []), (2.02, [])):
+    for written, expected in ((0.5, ["A"]), (1.995, []), (2.02, [])):
         b, w = await sent_answer()
         await confirm(b, w, "c", produced=2.0, written=written)
         assert [i[3] for i in b._missed] == expected
         assert not b._ledger
-
-
-async def test_request_after_interruption_pulls_the_replay_back():
-    b, w = await sent_answer()
-    b.speech_interrupted()
-    b.speech_requested(w.frames[-1].delivery, "c")
-    assert not b._queue
-    d, = b._ledger.values()
-    assert d.state == "playing" and d.context_id == "c"
-    await confirm(b, w, "c")
-    await spoken(b)
-    assert not b._ledger and not b._missed and texts(w) == ["A"]
 
 
 async def test_ledger_states_and_release():
@@ -540,6 +529,226 @@ async def test_ledger_states_and_release():
     assert not b._ledger
     item = Speech("answer", "B", missed=("answer", "s", "B"))
     assert await b.deliver(item)
+    b.attach(Worker())
+    assert len(b._ledger) == 1 and not b._missed
     b.detach(w)
     assert not b._ledger
     assert list(b._missed) == [(item.at, "answer", "s", "B", item.wall)]
+    await b.drain_background()
+    await spoken(b)
+
+
+def missed(b):
+    return [i[3] for i in b._missed]
+
+
+async def test_short_answer_with_nothing_written_is_restored():
+    b, w = await sent_answer()
+    await confirm(b, w, "c", produced=0.24, written=0)
+    assert missed(b) == ["A"] and not b._ledger
+
+
+async def test_more_than_one_lost_chunk_is_restored():
+    for produced, written, expected in ((0.601, 0.52, ["A"]), (0.601, 0.60, []), (0.6, 0.64, [])):
+        b, w = await sent_answer()
+        await confirm(b, w, "c", produced=produced, written=written)
+        assert missed(b) == expected and not b._ledger
+
+
+async def test_straddling_chunk_does_not_confirm_a_short_answer():
+    b, w = await sent_answer()
+    await confirm(b, w, "c", produced=0.31, written=0.04)
+    assert missed(b) == ["A"]
+
+
+async def two_requests():
+    b, w = await voiced("s", "t")
+    for session, text, ctx in (("s", "First", "x"), ("t", "Second", "y")):
+        await b.answer(b.sessions[session], text)
+        await spoken(b)
+        b.context_requested(ctx, b.gate.epoch)
+        b.speech_requested(w.frames[-1].delivery, ctx)
+    return b, w
+
+
+async def test_missing_stop_restores_both_answers():
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.tests.utils import run_test
+
+    from voice_relay.processors import Synth, Tap
+
+    b, _ = await two_requests()
+    ep = b.gate.epoch
+    await run_test(Pipeline([Synth(b, ep), Tap(b, ep)]), frames_to_send=[
+        TTSAudioRawFrame(bytes(48000), 24000, 1, context_id="x"), TTSStoppedFrame(context_id="y"),
+    ])
+    assert not b._ledger and missed(b) == ["First", "Second"]
+
+
+async def test_synthesis_error_restores_the_answer():
+    from pipecat.frames.frames import ErrorFrame
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.tests.utils import run_test
+    from pipecat.transports.base_output import BaseOutputTransport
+    from pipecat.transports.base_transport import TransportParams
+
+    from voice_relay.processors import Synth, Tap
+
+    class Out(BaseOutputTransport):
+        start = BaseOutputTransport.set_transport_ready
+
+        async def write_audio_frame(self, frame):
+            return True
+
+    async def synthesize(text, context_id):
+        yield TTSAudioRawFrame(bytes(24000), 24000, 1, context_id=context_id)
+        yield ErrorFrame("truncated")
+
+    b, w = await sent_answer()
+    ep = b.gate.epoch
+    b.synthesis_failed = Mock(wraps=b.synthesis_failed)
+    tts = watch_speech(OpenAITTSService(api_key="offline"), b, ep)
+    tts.run_tts = synthesize
+    out = Out(TransportParams(audio_out_enabled=True, audio_out_sample_rate=24000,
+                              audio_out_end_silence_secs=0))
+    await run_test(Pipeline([tts, Synth(b, ep), out, Tap(b, ep)]), frames_to_send=[w.frames[-1]])
+    assert missed(b) == ["A"] and not b._ledger
+    assert any(c.args[1] == "tts error" for c in b.synthesis_failed.call_args_list)
+
+
+async def test_short_synthesis_for_a_long_text_is_restored():
+    b, w = await voiced("s")
+    text = "x" * 300
+    for seconds, expected in ((1.0, [text]), (9.0, [])):
+        await b.answer(b.sessions["s"], text)
+        await spoken(b)
+        d, = b._ledger.values()
+        await confirm(b, w, str(seconds), produced=seconds)
+        assert missed(b) == expected
+        assert d.failed == ("short synthesis" if expected else None)
+
+
+async def test_floor_follows_the_speed():
+    b, w = await voiced("s")
+    assert b.speed == 1.0
+    await b.update_prefs(2.0, "alloy")
+    assert b.speed == 2.0
+    await b.answer(b.sessions["s"], "x" * 300)
+    await spoken(b)
+    await confirm(b, w, "c", produced=4.5)
+    assert not b._missed and not b._ledger
+
+
+async def test_tts_push_error_marks_the_playing_delivery():
+    b, w = await sent_answer()
+    tts = watch_speech(OpenAITTSService(api_key="offline"), b, b.gate.epoch)
+    tts.push_frame = AsyncMock()
+    b.speech_requested(w.frames[-1].delivery, "c")
+    await tts.push_error("boom")
+    assert b._ledger[w.frames[-1].delivery].failed == "tts error"
+
+
+async def test_older_playing_delivery_is_restored_at_the_next_stop():
+    b, w = await two_requests()
+    await confirm(b, w, "y")
+    assert not b._ledger and missed(b) == ["First"]
+
+
+async def test_dispatcher_stop_sweeps_an_older_dead_delivery():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "First")
+    await spoken(b)
+    b.speech_requested(w.frames[-1].delivery, "x")
+    b.context_requested("d", b.gate.epoch)
+    await playback(b)(TTSStoppedFrame(context_id="d"))
+    assert missed(b) == ["First"] and not b._ledger
+
+
+async def test_sweep_follows_request_order_not_dict_order():
+    b, w = await two_requests()
+    first, second = b._ledger.values()
+    b._ledger = dict(reversed(b._ledger.items()))
+    frame = next(f for f in w.frames if getattr(f, "delivery", None) == first.id)
+    await confirm(b, w, "x", frame=frame)
+    assert list(b._ledger.values()) == [second] and second.state == "playing"
+    assert not b._missed and first.seq < second.seq
+
+
+async def test_in_flight_answer_finishes_on_the_page_it_was_sent_to():
+    b, w = await sent_answer()
+    ep = b.gate.epoch
+    n = Worker()
+    b.attach(n)
+    assert not b._missed and len(b._ledger) == 1
+    await confirm(b, w, "c", epoch=ep)
+    assert not b._ledger and not b._missed
+    b.detach(n)
+    await b.drain_background()
+    await spoken(b)
+    assert not any("While you were away" in text for text in texts(w))
+
+
+async def test_in_flight_answer_returns_when_its_page_drops():
+    b, w = await sent_answer()
+    b.attach(Worker())
+    b.detach(w)
+    assert missed(b) == ["A"] and not b._ledger
+    await b.drain_background()
+    await spoken(b)
+
+
+async def two_pages():
+    b, w = await voiced("t", "s")
+    await b.answer(b.sessions["t"], "A")
+    await spoken(b)
+    old = b.gate.epoch
+    b.speech_requested(w.frames[-1].delivery, "x")
+    n = Worker()
+    b.attach(n)
+    await b.answer(b.sessions["s"], "B")
+    await spoken(b)
+    b.speech_requested(n.frames[-1].delivery, "y")
+    await b.answer(b.sessions["s"], "C")
+    await spoken(b)
+    return b, old
+
+
+async def test_barge_in_cuts_only_playing_items_of_the_live_page():
+    b, old = await two_pages()
+    b.speech_interrupted(epoch=b.gate.epoch)
+    assert [i.text for i in b._queue] == ["s: B"]
+    x, sent = b._ledger.values()
+    assert x.epoch == old and x.context_id == "x"
+    assert sent.state == "sent" and sent.text == "s: C"
+    await spoken(b)
+
+
+async def test_barge_in_on_a_stale_page_restores_its_playing_items():
+    b, old = await two_pages()
+    b.speech_interrupted(epoch=old)
+    assert missed(b) == ["A"] and not b._queue
+    y, sent = b._ledger.values()
+    assert y.context_id == "y" and sent.state == "sent" and sent.text == "s: C"
+
+
+async def test_sent_frame_after_a_cut_is_claimed_normally():
+    b, w = await sent_answer()
+    frame = w.frames[-1]
+    b.speech_interrupted()
+    assert frame.delivery in b._ledger and not b._queue
+    b.speech_requested(frame.delivery, "c")
+    assert b._ledger[frame.delivery].state == "playing"
+    await confirm(b, w, "c", frame=frame)
+    assert not b._ledger and not b._missed and texts(w).count("A") == 1
+
+
+async def test_cut_replay_on_a_stale_page_is_dropped_not_restored():
+    b, w = await sent_answer()
+    old = b.gate.epoch
+    b.speech_requested(w.frames[-1].delivery, "x")
+    b.speech_interrupted()
+    await spoken(b)
+    b.speech_requested(w.frames[-1].delivery, "r")
+    b.attach(Worker())
+    b.speech_interrupted(epoch=old)
+    assert not b._missed and not b._ledger and not b._queue

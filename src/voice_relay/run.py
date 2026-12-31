@@ -40,6 +40,7 @@ async def bot(runner_args: RunnerArguments) -> None:
                           tts=replace(current.tts, voice=PREFS.voice or current.tts.voice))
     else:
         current = replace(current, speed=min(current.speed, 1.2))
+    BRIDGE.speed = current.speed
     BRIDGE.tts_provider = current.tts.provider
     BRIDGE.quiet_seconds = current.quiet_minutes * 60
     if not BRIDGE._operator_pause_set:

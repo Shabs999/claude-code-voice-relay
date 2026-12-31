@@ -3,8 +3,13 @@ hears. Progress stays silent; voice requests get one reminder if no news arrives
 
 A project utterance is pending in _missed, waiting in _queue, sent or playing in the
 ledger for page E, or gone after confirmed audio and stop on E or a second cut.
-Page changes, failed sends and unconfirmed stops return payloads through _remember,
-where older items cannot displace newer ones. Frame identity links speech to requests.
+A delivery is confirmed or restored by the page it was sent to, live or not. It is
+released when that page leaves or his words cut it there. A newer page taking the
+voice releases nothing. Heard means the TTS's own stop reached the Tap in order,
+no synthesis error, missing stop or short synthesis was seen, and the server's track
+took at least what the TTS produced minus one 40 ms chunk. Everything else is one
+repeat. A lost prefix and a lost suffix are indistinguishable. The phone's own
+playback is not observed. Frame identity links speech to requests.
 Only the catch-up window and its 500-item oldest-out cap prune pending items.
 """
 
@@ -13,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,7 +37,9 @@ from .processors import ProjectSpeakFrame
 from .record import Line, filler, task_message
 from .sessions import ABORT, TASK, Session, Sessions, key, mentioned
 
-PLAYED_TOLERANCE = 0.3
+PLAYED_TOLERANCE = 0.01
+CHARS_PER_SECOND = 15.0
+MIN_PRODUCED_FRACTION = 0.4
 DEVELOPER = "developer"
 ANSWER = "Claude Code in {name} finished its turn. Its final text:\n\n{answer}"
 ANSWER_SPLIT = (
@@ -202,7 +209,6 @@ class Speech:
 
     at: float = field(default_factory=lambda: time.monotonic())
     wall: float = field(default_factory=lambda: time.time())
-    cut_from: int | None = None
 
 
 @dataclass
@@ -217,6 +223,12 @@ class Delivery:
     context_id: str | None = None
     produced: float = 0.0
     written: float = 0.0
+    failed: str | None = None
+    seq: int = 0
+
+
+def _heard(d: Delivery) -> bool:
+    return d.produced > 0 and not d.failed and d.written >= d.produced - PLAYED_TOLERANCE
 
 
 class Bridge:
@@ -267,6 +279,11 @@ class Bridge:
         self._aimed_reply_to: int | None = None
         self._aimed_quote: str | None = None
         self._ledger: dict[int, Delivery] = {}
+        self._req_seq = 0
+        self._ctx_seq: OrderedDict[str, int] = OrderedDict()
+        self._talking_pages: set[int] = set()
+        self._settled: dict[str, float] = {}
+        self.speed: float = 1.0
         self._delivery_id = 0
 
     def _telegram_background(self, coro: Any, log_fmt: str) -> None:
@@ -541,9 +558,13 @@ class Bridge:
         llm.register_function(SET_PAUSE.name, guarded(self._set_pause))
 
     def operator_started(self, epoch: int | None = None) -> None:
+        if epoch is not None:
+            self._talking_pages.add(epoch)
         self.gate.on(Event.OPERATOR_STARTED, epoch)
 
     def operator_stopped(self, epoch: int | None = None) -> None:
+        if epoch is not None:
+            self._talking_pages.discard(epoch)
         self.gate.on(Event.OPERATOR_STOPPED, epoch)
 
     def _remember_items(self, items: deque) -> None:
@@ -575,41 +596,44 @@ class Bridge:
             restore()
         return ok
 
-    def _release_ledger(self) -> int:
-        pending, self._ledger = self._ledger, {}
-        for d in pending.values():
-            if d.restore:
-                d.restore()
-        if pending:
-            logger.info("voice: released {} deliveries on page change", len(pending))
-        return len(pending)
+    def _release_ledger(self, epochs: set[int]) -> int:
+        restored = 0
+        for d in list(self._ledger.values()):
+            if d.epoch in epochs:
+                del self._ledger[d.id]
+                if d.restore:
+                    d.restore()
+                    restored += 1
+        if restored:
+            logger.info("voice: restored {} deliveries on detach", restored)
+        return restored
 
-    def speech_requested(self, delivery_id: int, context_id: str) -> None:
+    def context_requested(self, context_id: str, epoch: int | None) -> None:
+        self._req_seq += 1
+        self._ctx_seq[context_id] = self._req_seq
+        self._ctx_seq.move_to_end(context_id)
+        if len(self._ctx_seq) > 64:
+            self._ctx_seq.popitem(last=False)
+
+    def speech_requested(
+        self, delivery_id: int, context_id: str, epoch: int | None = None,
+    ) -> None:
         d = self._ledger.get(delivery_id)
-        if d is None:
-            # The interruption overtook this frame, but the original still reached TTS.
-            for index, item in enumerate(self._queue):
-                if (isinstance(item, Speech) and item.kind == "replay"
-                        and item.cut_from == delivery_id):
-                    self._queue.pop(index)
-                    d = Delivery(delivery_id, item.text, item.feed_id, False,
-                                 item.restore, self.gate.epoch)
-                    self._ledger[d.id] = d
-                    break
-            else:
-                logger.debug("voice: unknown delivery {}", delivery_id)
-                return
-        else:
-            for older in list(self._ledger.values()):
-                if older is d:
-                    break
-                if older.state == "sent" and older.epoch == d.epoch:
-                    del self._ledger[older.id]
-                    if older.restore:
-                        older.restore()
-                    logger.info("voice: skipped delivery {} before {}", older.id, delivery_id)
+        page = self.gate.epoch if epoch is None else epoch
+        if d is None or d.epoch != page:
+            logger.debug("voice: unknown delivery {} on page {}", delivery_id, page)
+            return
+        if context_id not in self._ctx_seq:
+            self.context_requested(context_id, page)
+        for older in list(self._ledger.values()):
+            if older.id < d.id and older.state == "sent" and older.epoch == page:
+                del self._ledger[older.id]
+                if older.restore:
+                    older.restore()
+                logger.info("voice: skipped delivery {} before {}", older.id, delivery_id)
         d.state = "playing"
         d.context_id = context_id
+        d.seq = self._ctx_seq[context_id]
 
     def _playing(self, context_id: str | None) -> Delivery | None:
         if context_id is None:
@@ -624,33 +648,60 @@ class Bridge:
         if d := self._playing(context_id):
             d.written = seconds
 
-    def speech_completed(self, context_id: str | None) -> None:
-        d = self._playing(context_id)
-        if d is None:
-            return
-        del self._ledger[d.id]
-        if d.produced > 0 and d.written >= d.produced - PLAYED_TOLERANCE:
-            return
-        if d.restore:
-            d.restore()
-            logger.info("delivery {} ended with {:.1f} of {:.1f} s written: back in the catch-up",
-                        d.id, d.written, d.produced)
+    def synthesis_failed(
+        self, context_id: str | None, reason: str, epoch: int | None = None,
+    ) -> None:
+        if d := self._playing(context_id):
+            d.failed = reason
+            logger.info("delivery {} synthesis failed: {}", d.id, reason)
 
-    def speech_interrupted(self, context_id: str | None = None) -> None:
-        cut = list(self._ledger.values())
-        self._ledger.clear()
+    def tts_error(self, epoch: int | None) -> None:
+        for d in self._ledger.values():
+            if d.epoch == epoch and d.state == "playing":
+                self.synthesis_failed(d.context_id, "tts error", epoch)
+
+    def speech_completed(self, context_id: str | None, epoch: int | None = None) -> None:
+        page = self.gate.epoch if epoch is None else epoch
+        d = self._playing(context_id)
+        if d and d.epoch == page:
+            del self._ledger[d.id]
+            expected = len(d.text) / (CHARS_PER_SECOND * self.speed)
+            if d.produced < MIN_PRODUCED_FRACTION * expected:
+                d.failed = "short synthesis"
+            if not _heard(d) and d.restore:
+                d.restore()
+                logger.info("delivery {} ended with {:.2f} of {:.2f} s written, failed={}: "
+                            "back in the catch-up", d.id, d.written, d.produced, d.failed)
+
+        # The TTS serializes requests, including untracked Dispatcher speech.
+        seq = self._ctx_seq.get(context_id, float("inf"))
+        for older in list(self._ledger.values()):
+            if older.epoch == page and older.state == "playing" and older.seq < seq:
+                del self._ledger[older.id]
+                if older.restore:
+                    older.restore()
+                logger.info("delivery {} never reported its stop; back in the catch-up", older.id)
+
+    def speech_interrupted(
+        self, context_id: str | None = None, epoch: int | None = None,
+    ) -> None:
+        # A sent frame can still reach its inline TTS request after the interruption.
+        cut = [d for d in self._ledger.values()
+               if d.state == "playing" and (epoch is None or d.epoch == epoch)]
+        for d in cut:
+            del self._ledger[d.id]
         logger.info(
             "replay-once: barge-in cut {} tracked item(s), {} already replayed",
             len(cut), sum(d.replayed for d in cut),
         )
-        if self._worker is None:
+        if self._worker is None or not self.live(epoch):
             for d in cut:
-                if d.restore:
+                if d.restore and (self._worker is None or not d.replayed):
                     d.restore()
             return
         replays = [
             Speech("replay", d.text, feed_id=d.feed_id, replayed=True,
-                   restore=d.restore, cut_from=d.id)
+                   restore=d.restore)
             for d in cut if not d.replayed
         ]
         if replays:
@@ -667,7 +718,6 @@ class Bridge:
                         "the voice link", epoch)
             return False
         if self._worker is not worker:
-            self._release_ledger()
             self._replayed_worker = None
         self._worker = worker
         self.gate.reset(epoch)
@@ -680,27 +730,40 @@ class Bridge:
         return True
 
     def detach(self, worker: PipelineWorker) -> None:
-        for epoch, page in list(self._pages.items()):
-            if page is worker:
-                del self._pages[epoch]
-        if self._worker is worker:
-            self._release_ledger()
-            self._replayed_worker = None
-            self._worker = None
-            self.gate.reset(None)
-            if self._fallback is not None:
-                self._fallback.cancel()
-                self._fallback = None
-            if self._linked_task is not None:
-                self._linked_task.cancel()
-                self._linked_task = None
+        epochs = {epoch for epoch, page in self._pages.items() if page is worker}
+        for epoch in epochs:
+            del self._pages[epoch]
+        self._talking_pages.difference_update(epochs)
+        restored = self._release_ledger(epochs)
+        if self._worker is not worker:
+            if restored and self._worker is not None:
+                self._replayed_worker = None
+                self._telegram_background(
+                    self.replay(), "voice: re-briefing after a page left failed: {}",
+                )
+            return
+        self._replayed_worker = None
+        self._worker = None
+        self.gate.reset(None)
+        if self._fallback is not None:
+            self._fallback.cancel()
+            self._fallback = None
+        if self._linked_task is not None:
+            self._linked_task.cancel()
+            self._linked_task = None
 
-            if self._pages:
-                newest = max(self._pages)
-                self._worker = self._pages[newest]
-                self.gate.reset(newest)
-                self._fallback = asyncio.create_task(self._remind())
-                self._telegram_background(self.replay(), "voice: promotion replay failed: {}")
+        if self._pages:
+            newest = max(self._pages)
+            self._worker = self._pages[newest]
+            self.gate.reset(newest)
+            self.gate.on(Event.OPERATOR_STARTED, newest)
+            if newest not in self._talking_pages:
+                self.gate.on(Event.OPERATOR_STOPPED, newest)
+            self._queue.insert(0, Speech("note", "This page has the voice link now."))
+            if self._speaker is None or self._speaker.done():
+                self._speaker = asyncio.create_task(self._drain())
+            self._fallback = asyncio.create_task(self._remind())
+            self._telegram_background(self.replay(), "voice: promotion replay failed: {}")
 
     def voice(self) -> bool:
         return self._worker is not None
@@ -897,7 +960,7 @@ class Bridge:
             if self.held():
                 remaining: list[Update | Speech] = []
                 for item in self._queue:
-                    if isinstance(item, Speech) and item.kind == "replay":
+                    if isinstance(item, Speech) and item.kind in {"replay", "note"}:
                         if not item.replayed:
                             await self.deliver(item)
                         elif item.restore:
@@ -959,6 +1022,7 @@ class Bridge:
         session.asked_at = None
         if stopped:  # the operator asked for it and heard it confirmed
             return True
+        self._settled[session.name] = time.monotonic()
         self._missed = deque(
             (item for item in self._missed if not (
                 item[2] == session.name
@@ -977,6 +1041,9 @@ class Bridge:
                 "telegram: answer hook failed: {}",
             )
         spoken, detail = split_answer(text)
+        self._missed = deque(
+            (i for i in self._missed if i[1:4] != ("answer", session.name, spoken)), maxlen=500,
+        )
         content = (
             ANSWER_SPLIT.format(name=session.name, spoken=spoken, detail=detail)
             if detail else ANSWER.format(name=session.name, answer=spoken)
@@ -1303,12 +1370,21 @@ class Bridge:
         at: float | None = None, wall: float | None = None,
     ) -> None:
         self._prune_missed()
-        if any(i[1:4] == (kind, name, text) for i in self._missed):
-            return
+        # A fresh answer may share the arrival timestamp on a coarse clock.
+        restoring = at is not None
         at = time.monotonic() if at is None else at
         wall = time.time() if wall is None else wall
         replaceable = {"progress", "answer", "waiting", "update-milestone", "update-done"}
+        for old in self._missed:
+            if old[1:4] == (kind, name, text):
+                if old[0] >= at:
+                    return
+                self._missed.remove(old)
+                break
         if kind in replaceable:
+            if restoring and kind != "answer" and at <= self._settled.get(name, float("-inf")):
+                logger.debug("catch-up already answered for {}", name)
+                return
             if any(i[2] == name and i[0] > at and i[1] in (kind, "answer")
                    for i in self._missed):
                 logger.debug("catch-up already holds a newer {} for {}", kind, name)
@@ -1357,6 +1433,7 @@ class Bridge:
         await asyncio.sleep(0)
 
     async def update_prefs(self, speed: float, voice: str) -> None:
+        self.speed = speed
         if self._worker is not None and self.tts_provider == "openai":
             await self._worker.queue_frame(
                 TTSUpdateSettingsFrame(settings={"voice": voice, "speed": speed})
