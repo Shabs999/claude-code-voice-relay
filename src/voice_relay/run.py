@@ -62,7 +62,7 @@ async def bot(runner_args: RunnerArguments) -> None:
             services.stt(current.stt),
             user,
             llm,
-            Preamble(),
+            Preamble(BRIDGE, epoch),
             SpokenReply(BRIDGE),
             services.watch_speech(services.tts(current.tts, speed=current.speed), BRIDGE, epoch),
             transport.output(),
@@ -76,13 +76,15 @@ async def bot(runner_args: RunnerArguments) -> None:
 
     @user.event_handler("on_user_turn_message_added")
     async def _operator_said(aggregator, message) -> None:
-        BRIDGE.operator_said(message.content)
+        BRIDGE.operator_heard(message.content, epoch)
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
 
     @worker.rtvi.event_handler("on_client_ready")
     async def _on_client_ready(rtvi: object) -> None:
+        if not BRIDGE.live(epoch):
+            return
         await BRIDGE.say(f"{current.greeting} {BRIDGE.linked_line()}")
         await BRIDGE.replay()
 

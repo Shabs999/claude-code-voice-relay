@@ -9,6 +9,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.tests.utils import run_test
 
+from voice_relay.bridge import Tracked
 from voice_relay.processors import Preamble
 
 CALL = FunctionCallFromLLM(function_name="send_task", tool_call_id="1", arguments={}, context=None)
@@ -231,10 +232,10 @@ async def test_tap_from_a_replaced_connection_is_ignored():
     stale = playback(bridge)
     new = Worker()
     bridge.attach(new)
-    bridge._contexts["x"] = ("x", 1, False)
+    bridge._contexts["x"] = Tracked("x", "x", 1, False, restore=None)
     await stale(LLMFullResponseStartFrame(), BotStartedSpeakingFrame(), InterruptionFrame())
     assert bridge.gate.state is State.IDLE
-    assert bridge._contexts == {"x": ("x", 1, False)}
+    assert bridge._contexts == {"x": Tracked("x", "x", 1, False, restore=None)}
     assert bridge._queue == []
     await playback(bridge)(LLMFullResponseStartFrame())
     assert bridge.gate.state is State.DISPATCHER
@@ -250,3 +251,29 @@ def test_run_wires_one_epoch_per_connection():
     assert "BRIDGE, epoch)" in source.split("watch_speech(", 1)[1].split("transport.output()", 1)[0]
     assert "BRIDGE.attach(worker, epoch)" in source
     assert "operator_started(" not in source and "operator_stopped(" not in source
+    ready = source.split("on_client_ready", 1)[1].split("on_client_disconnected", 1)[0]
+    assert "BRIDGE.live(epoch)" in ready
+    assert "Preamble(BRIDGE, epoch)" in source
+    assert "operator_heard(message.content, epoch)" in source
+
+
+async def test_preamble_reports_streamed_text_to_the_gate():
+    from test_bridge import voiced
+
+    bridge, _ = await voiced("s")
+    calls = []
+
+    def record(epoch):
+        calls.append(epoch)
+        return True
+
+    bridge.gate.activity = record
+    frames = [
+        LLMFullResponseStartFrame(),
+        LLMTextFrame("one "),
+        LLMTextFrame("two "),
+        LLMFullResponseEndFrame(),
+    ]
+    down, _ = await run_test(Preamble(bridge, bridge.gate.epoch), frames_to_send=frames)
+    assert calls == [bridge.gate.epoch] * 2
+    assert [frame for frame in down if isinstance(frame, LLMTextFrame)] == frames[1:3]

@@ -7,6 +7,7 @@ import asyncio
 import re
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -188,6 +189,16 @@ class Speech:
     feed_id: int | None = None
     replayed: bool = False
     items: deque | None = None
+    restore: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True)
+class Tracked:
+    key: str
+    text: str
+    feed_id: int | None  # A catch-up briefing spans multiple feed entries.
+    replayed: bool
+    restore: Callable[[], None] | None
 
 
 class Bridge:
@@ -237,8 +248,8 @@ class Bridge:
         self._answering: set[int] = set()
         self._aimed_reply_to: int | None = None
         self._aimed_quote: str | None = None
-        self._announced: list[tuple[str, str, int, bool]] = []
-        self._contexts: dict[str, tuple[str, int, bool]] = {}
+        self._announced: list[Tracked] = []
+        self._contexts: dict[str, Tracked] = {}
 
     def _telegram_background(self, coro: Any, log_fmt: str) -> None:
         task = asyncio.create_task(coro)
@@ -374,6 +385,13 @@ class Bridge:
         self._gag = True
         await params.result_callback(message + " Say nothing.")
 
+    def operator_heard(self, text: str, epoch: int | None = None) -> bool:
+        if not self.live(epoch):
+            return False
+        self.operator_said(text)
+        self.gate.on(Event.ASKED, epoch)
+        return True
+
     def operator_said(self, text: str, *, typed: bool = False) -> None:
         if not text.strip():
             return
@@ -506,25 +524,63 @@ class Bridge:
         text = re.sub(r"[*_`#]", "", text.casefold())
         return re.sub(r"\s+", " ", text).strip()
 
-    def _pop_announced(self, request_text: str) -> tuple[str, int, bool] | None:
+    def _pop_announced(self, request_text: str) -> Tracked | None:
         req_key = self._replay_once_key(request_text)
-        for i, (ann_key, _, _, _) in enumerate(self._announced):
-            if ann_key == req_key:
-                return self._announced.pop(i)[1:]
-        for i, (ann_key, _, _, _) in enumerate(self._announced):
-            shorter, longer = sorted((len(ann_key), len(req_key)))
+        for i, entry in enumerate(self._announced):
+            if entry.key == req_key:
+                return self._consume_announced(i)
+        for i, entry in enumerate(self._announced):
+            shorter, longer = sorted((len(entry.key), len(req_key)))
             if shorter < 20 or shorter < 0.8 * longer:
                 continue
-            if ann_key in req_key or req_key in ann_key:
-                return self._announced.pop(i)[1:]
+            if entry.key in req_key or req_key in entry.key:
+                return self._consume_announced(i)
         return None
 
-    def _track_speech(self, text: str, feed_id: int | None, *, replayed: bool = False) -> None:
-        if feed_id is None:
+    def _consume_announced(self, i: int) -> Tracked:
+        # TTS requests arrive in order, so earlier unmatched announcements are stale.
+        if i:
+            logger.debug("voice: dropped {} skipped announcement(s)", i)
+        entry = self._announced[i]
+        del self._announced[:i + 1]
+        return entry
+
+    def _track_speech(
+        self, text: str, feed_id: int | None, *, replayed: bool = False,
+        restore: Callable[[], None] | None = None,
+    ) -> None:
+        if feed_id is None and restore is None:
             return
-        while len(self._announced) >= 20:
+        if len(self._announced) >= 200:
             self._announced.pop(0)
-        self._announced.append((self._replay_once_key(text), text, feed_id, replayed))
+        key = self._replay_once_key(text)
+        self._announced.append(Tracked(key, text, feed_id, replayed, restore))
+
+    def _restore_for(self, item: Speech) -> Callable[[], None] | None:
+        if item.missed is not None:
+            return lambda: self._remember(*item.missed)
+        if item.items is not None:
+            return lambda: self._missed.extendleft(reversed(item.items))
+        return None
+
+    def _take_in_flight(self) -> list[Tracked]:
+        entries = list(self._contexts.values()) + self._announced
+        self._contexts.clear()
+        self._announced.clear()
+        return entries
+
+    def _restore_in_flight(self) -> int:
+        count = 0
+        for entry in self._take_in_flight():
+            if entry.restore is not None:
+                entry.restore()
+                count += 1
+        if count:
+            logger.info(
+                "voice: {} item(s) were still playing when the connection changed; "
+                "back in the catch-up", count,
+            )
+        return count
 
     def tts_requested(self, context_id: str, text: str) -> None:
         entry = self._pop_announced(text)
@@ -537,37 +593,41 @@ class Bridge:
 
     def speech_interrupted(self, context_id: str | None = None) -> None:
         # A barge-in also drops requests still waiting in the TTS input queue.
-        cut = list(self._contexts.values()) + [
-            (text, fid, rep) for _, text, fid, rep in self._announced
-        ]
-        self._contexts.clear()
-        self._announced.clear()
+        cut = self._take_in_flight()
         logger.info(
             "replay-once: barge-in cut {} tracked item(s), {} already replayed",
-            len(cut), sum(1 for _, _, rep in cut if rep),
+            len(cut), sum(t.replayed for t in cut),
         )
         if self._worker is None or not cut:
             return
         replays = [
-            Speech("replay", text, feed_id=fid, replayed=True)
-            for text, fid, rep in cut if not rep
+            Speech("replay", t.text, feed_id=t.feed_id, replayed=True, restore=t.restore)
+            for t in cut if not t.replayed
         ]
         if replays:
             self._queue[:0] = replays
             if self._speaker is None or self._speaker.done():
                 self._speaker = asyncio.create_task(self._drain())
 
-    def attach(self, worker: PipelineWorker, epoch: int | None = None) -> None:
+    def attach(self, worker: PipelineWorker, epoch: int | None = None) -> bool:
+        live = self.gate.epoch
+        if epoch is not None and live is not None and epoch < live:
+            logger.info(
+                "voice: connection {} finished its setup after connection {} went live; "
+                "it stays silent", epoch, live,
+            )
+            return False
+        if self._worker is not None and self._worker is not worker:
+            self._restore_in_flight()
         self._worker = worker
         self.gate.reset(epoch if epoch is not None else self.gate.new_epoch())
-        self._announced.clear()
-        self._contexts.clear()
         self._linked_said = None
         if self._fallback is not None:
             self._fallback.cancel()
         self._fallback = asyncio.create_task(self._remind())
         for session in self.sessions.all():
             session.want_history()
+        return True
 
     def detach(self, worker: PipelineWorker) -> None:
         if self._replayed_worker is worker:
@@ -580,8 +640,7 @@ class Bridge:
         if self._worker is worker:
             self._worker = None
             self.gate.reset(None)
-            self._announced.clear()
-            self._contexts.clear()
+            self._restore_in_flight()
             if self._fallback is not None:
                 self._fallback.cancel()
                 self._fallback = None
@@ -778,6 +837,12 @@ class Bridge:
         if self._speaker is None or self._speaker.done():
             self._speaker = asyncio.create_task(self._drain())
 
+    def _track_item(self, item: Speech) -> None:
+        self._track_speech(
+            item.text, item.feed_id, replayed=item.replayed,
+            restore=item.restore or self._restore_for(item),
+        )
+
     async def _drain(self) -> None:
         while self._queue:
             await self.gate.wait()
@@ -787,7 +852,7 @@ class Bridge:
                     if isinstance(item, Speech) and item.kind == "replay":
                         if item.replayed:
                             continue
-                        self._track_speech(item.text, item.feed_id, replayed=item.replayed)
+                        self._track_item(item)
                         await self.say(item.text, missed=item.missed)
                     else:
                         remaining.append(item)
@@ -798,7 +863,7 @@ class Bridge:
             while index < len(items):
                 item = items[index]
                 if isinstance(item, Speech):
-                    self._track_speech(item.text, item.feed_id, replayed=item.replayed)
+                    self._track_item(item)
                     if not await self.say(item.text, missed=item.missed) and item.items is not None:
                         self._missed.extendleft(reversed(item.items))
                     index += 1
@@ -819,12 +884,16 @@ class Bridge:
             ))
             + (" " + item.choices() if item.choices() else "") for item in items
         )
-        self._track_speech(content, items[-1].feed_id if items else None)
+
+        def restore() -> None:
+            for item in items:
+                self._remember_update(item)
+
+        self._track_speech(content, items[-1].feed_id if items else None, restore=restore)
         if await self.say(content):
             self._current = items[-1].session
         else:
-            for item in items:
-                self._remember_update(item)
+            restore()
 
     async def history(self, session: Session, text: str) -> bool:
         return await self._append(HISTORY.format(name=session.name, history=text))

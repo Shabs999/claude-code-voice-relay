@@ -336,3 +336,26 @@ def test_random_sequences_never_stick(clock):
         clock[0] += (gate_module.OPERATOR_CAP_SECONDS + gate_module.CAP_SECONDS
                      + gate_module.REPLY_SECONDS + gate_module.SETTLE_SECONDS + 4 + 1)
         assert g.may_speak(), g.describe()
+
+
+def test_text_activity_extends_the_cap(clock):
+    g = gate()
+    g.on(Event.RESPONSE_STARTED)
+    for t in range(5, 61, 5):
+        clock[0] = t
+        assert g.activity(1) is True
+        assert not g.may_speak() and g.state is State.DISPATCHER
+    clock[0] = 60 + gate_module.CAP_SECONDS - 0.1
+    assert not g.may_speak()
+    clock[0] += 0.2
+    assert g.may_speak()
+    assert g.state is State.IDLE
+
+
+def test_stale_text_activity_does_not_extend_the_cap(clock):
+    g = gate()
+    g.on(Event.RESPONSE_STARTED)
+    clock[0] = gate_module.CAP_SECONDS - 1
+    assert g.activity(99) is False
+    clock[0] += 2
+    assert g.may_speak()

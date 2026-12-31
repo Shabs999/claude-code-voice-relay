@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -21,10 +22,10 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.tts import OpenAITTSService
 from pipecat.utils.frame_queue import FrameQueue
 
-from test_bridge import playback, spoken, voiced
+from test_bridge import Worker, playback, spoken, voiced
 from voice_relay import bridge as module
 from voice_relay import gate as gate_module
-from voice_relay.bridge import Speech
+from voice_relay.bridge import Speech, Tracked
 from voice_relay.gate import Event, State
 from voice_relay.services import watch_speech
 
@@ -49,9 +50,13 @@ async def test_barge_in_replays_answer_once():
     text = texts(worker)[0]
     feed_id = bridge.feed.last_id()
     assert feed_id is not None
-    assert bridge._announced == [(bridge._replay_once_key(text), text, feed_id, False)]
+    assert [(t.key, t.text, t.feed_id, t.replayed) for t in bridge._announced] == [
+        (bridge._replay_once_key(text), text, feed_id, False)
+    ]
     bridge.tts_requested("c1", text)
-    assert bridge._contexts == {"c1": (text, feed_id, False)}
+    assert {k: (t.text, t.feed_id, t.replayed) for k, t in bridge._contexts.items()} == {
+        "c1": (text, feed_id, False)
+    }
     bridge.speech_interrupted("c1")
     assert len(bridge._queue) == 1
     item = bridge._queue[0]
@@ -112,11 +117,12 @@ async def test_dispatcher_tts_ignored():
 
 async def test_detach_clears_maps():
     bridge, worker = await voiced("shop")
-    bridge._announced.append(("x", "x", 1, False))
-    bridge._contexts["c1"] = ("x", 1, False)
+    bridge._announced.append(Tracked("x", "x", 1, False, restore=None))
+    bridge._contexts["c1"] = Tracked("x", "x", 1, False, restore=None)
     bridge.detach(worker)
     assert bridge._announced == []
     assert bridge._contexts == {}
+    assert list(bridge._missed) == []
     bridge.speech_interrupted("c1")
     assert bridge._queue == []
     bridge.detach(worker)
@@ -133,7 +139,9 @@ async def test_tts_prepared_text_still_matches_announced():
     feed_id = bridge.feed.last_id()
     prepared = f"  **{text}**  "
     bridge.tts_requested("c1", prepared)
-    assert bridge._contexts == {"c1": (text, feed_id, False)}
+    assert {k: (t.text, t.feed_id, t.replayed) for k, t in bridge._contexts.items()} == {
+        "c1": (text, feed_id, False)
+    }
     bridge.speech_interrupted("c1")
     assert len(bridge._queue) == 1
     assert bridge._queue[0].replayed
@@ -186,7 +194,7 @@ async def test_fallback_still_covers_a_rewritten_long_text():
     bridge._track_speech(text, 3)
     bridge._track_speech(text + " More.", 4)
     bridge.tts_requested("c", text[:-1])
-    assert bridge._contexts["c"][1] == 3
+    assert bridge._contexts["c"].feed_id == 3
     bridge.detach(worker)
 
 
@@ -198,9 +206,9 @@ async def test_repeated_wording_tracks_both():
     assert len(bridge._announced) == 2
     bridge.tts_requested("1", "Done")
     bridge.tts_requested("2", "DONE")
-    assert bridge._contexts["1"][0] == "Done"
-    assert bridge._contexts["2"][0] == "DONE"
-    assert bridge._contexts["1"][1] != bridge._contexts["2"][1]
+    assert bridge._contexts["1"].text == "Done"
+    assert bridge._contexts["2"].text == "DONE"
+    assert bridge._contexts["1"].feed_id != bridge._contexts["2"].feed_id
     bridge.detach(worker)
 
 
@@ -246,7 +254,12 @@ def offline_tts(bridge):
 async def test_sweep_from_tts_hooks_keeps_order():
     bridge, worker = await voiced("s")
     tts, _ = offline_tts(bridge)
-    bridge._contexts.update({x: (x, i, False) for i, x in enumerate("AB")})
+    bridge._contexts.update(
+        {
+            x: Tracked(bridge._replay_once_key(x), x, i, False, restore=None)
+            for i, x in enumerate("AB")
+        }
+    )
     await tts.create_audio_context("A")
     await tts.create_audio_context("B")
     await tts._interrupt_audio_contexts()
@@ -257,7 +270,7 @@ async def test_sweep_from_tts_hooks_keeps_order():
 
 async def test_replay_is_still_once():
     bridge, worker = await voiced("s")
-    bridge._contexts["c"] = ("A", 1, False)
+    bridge._contexts["c"] = Tracked("a", "A", 1, False, restore=None)
     bridge.speech_interrupted("c")
     bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
@@ -273,14 +286,14 @@ async def test_replay_is_still_once():
 async def test_completed_synthesis_is_not_completed_playback():
     bridge, worker = await voiced("s")
     tts, queue = offline_tts(bridge)
-    bridge._contexts["c"] = ("A", 1, False)
+    bridge._contexts["c"] = Tracked("a", "A", 1, False, restore=None)
     await tts.create_audio_context("c")
     audio = TTSAudioRawFrame(bytes(48000), 24000, 1, context_id="c")
     await tts.append_to_audio_context("c", audio)
     await tts.remove_audio_context("c")
     await tts._handle_audio_context("c")
     assert queue.qsize() == 1
-    assert bridge._contexts == {"c": ("A", 1, False)}
+    assert bridge._contexts == {"c": Tracked("a", "A", 1, False, restore=None)}
 
     from voice_relay.processors import Tap
 
@@ -293,7 +306,7 @@ async def test_completed_synthesis_is_not_completed_playback():
     bridge.detach(worker)
 
     bridge, worker = await voiced("s")
-    bridge._contexts["c"] = ("A", 1, False)
+    bridge._contexts["c"] = Tracked("a", "A", 1, False, restore=None)
     played = Tap(bridge, bridge.gate.epoch)
     played.push_frame = AsyncMock()
     await played.process_frame(TTSStoppedFrame(context_id="c"), FrameDirection.DOWNSTREAM)
@@ -378,3 +391,91 @@ async def test_interrupted_answer_replays_once_after_recovery_turn(monkeypatch):
     bridge.speech_interrupted("c2")
     assert bridge._queue == []
     bridge.detach(worker)
+
+
+async def test_disconnect_mid_playback_returns_answer_to_catchup():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    b.tts_requested("c", "A")
+    b.detach(w)
+    assert [i[1:4] for i in b._missed] == [("answer", "s", "A")]
+    n = Worker()
+    b.attach(n)
+    await b.replay()
+    assert len(texts(n)) == 1 and "A" in texts(n)[0]
+
+
+async def test_new_page_during_playback_returns_answer_to_catchup():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    b.tts_requested("c", "A")
+    n = Worker()
+    b.attach(n)
+    await b.replay()
+    b.detach(w)
+    assert len(texts(n)) == 1 and "A" in texts(n)[0]
+    assert not b._missed
+
+
+async def test_played_item_is_not_returned_to_catchup():
+    b, w = await voiced("s")
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    b.tts_requested("c", "A")
+    b.speech_completed("c")
+    b.detach(w)
+    assert list(b._missed) == []
+
+    # The same answer must survive a disconnect without the completion signal.
+    n = Worker()
+    b.attach(n)
+    await b.answer(b.sessions["s"], "A")
+    await spoken(b)
+    b.tts_requested("next", "A")
+    b.detach(n)
+    assert [i[1:4] for i in b._missed] == [("answer", "s", "A")]
+
+
+async def test_update_batch_in_flight_at_disconnect_is_remembered():
+    b, w = await voiced("s")
+    await b.update(b.sessions["s"], "done", "finished", None, False)
+    await spoken(b)
+    b.tts_requested("c", texts(w)[0])
+    b.detach(w)
+    assert [i[1:3] for i in b._missed] == [("update-done", "s")]
+
+
+async def test_catchup_briefing_in_flight_at_disconnect_keeps_its_items():
+    b, w = await voiced("s")
+    b._remember("answer", "s", "done")
+    items, b._missed = b._missed, deque(maxlen=500)
+    await b._deliver_catchup(items)
+    await spoken(b)
+    b.tts_requested("c", texts(w)[0])
+    b.detach(w)
+    assert list(b._missed) == list(items)
+
+
+async def test_twenty_one_interrupted_answers_all_replay():
+    b, w = await voiced("s")
+    for i in range(21):
+        await b.answer(b.sessions["s"], str(i))
+    await spoken(b)
+    assert len(texts(w)) == 21
+    b.tts_requested("c", "0")
+    b.speech_interrupted("c")
+    assert len(b._queue) == 21
+    assert any(item.text == "0" for item in b._queue)
+
+
+async def test_skipped_announcements_are_dropped_on_the_next_match():
+    b, _ = await voiced("s")
+    b._track_speech("alpha one two", 1)
+    b._track_speech("bravo three four", 2)
+    b._track_speech("charlie five six", 3)
+    b.tts_requested("x", "bravo three four")
+    assert len(b._announced) == 1
+    assert b._contexts["x"].text == "bravo three four"
+    assert [t.text for t in b._announced] == ["charlie five six"]

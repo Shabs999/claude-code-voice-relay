@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    LLMThoughtTextFrame,
     TTSStoppedFrame,
     UserStartedSpeakingFrame,
 )
@@ -66,8 +67,10 @@ class Preamble(FrameProcessor):
     """Holds each response's text until its end and drops it if the response calls a tool, so
     no words before a tool call are spoken. The tool call frame can overtake the response."""
 
-    def __init__(self) -> None:
+    def __init__(self, bridge=None, epoch: int | None = None) -> None:
         super().__init__()
+        self._bridge = bridge
+        self._epoch = epoch
         self._held: list[LLMTextFrame] = []
         self._chars = 0
         self._holding = False
@@ -75,6 +78,9 @@ class Preamble(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
+        if (self._bridge is not None and direction is FrameDirection.DOWNSTREAM
+                and isinstance(frame, (LLMTextFrame, LLMThoughtTextFrame))):
+            self._bridge.gate.activity(self._epoch)
         if direction is not FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):

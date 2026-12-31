@@ -203,3 +203,42 @@ def test_settings_operator_pause() -> None:
     assert settings.load({"VOICE_RELAY_OPERATOR_PAUSE": "6"}).operator_pause == 6.0
     with pytest.raises(settings.SettingsError):
         settings.load({"VOICE_RELAY_OPERATOR_PAUSE": "abc"})
+
+
+async def test_older_connection_finishing_setup_late_does_not_take_over():
+    b, _ = await voiced("s")
+    g = b.gate
+    i, j = g.new_epoch(), g.new_epoch()
+    wj, wi = Worker(), Worker()
+    b.attach(wj, j)
+    g.on(Event.OPERATOR_STARTED, j)
+    accepted = b.attach(wi, i)
+    assert not g.may_speak()
+    assert g.state is State.OPERATOR
+    assert g.epoch == j and b._worker is wj
+    assert g.on(Event.OPERATOR_STARTED, j) is True
+    assert g.on(Event.OPERATOR_STARTED, i) is False
+    assert accepted is False
+    b.detach(wi)
+    assert b._worker is wj and g.epoch == j
+    b.detach(wj)
+    assert b._worker is None
+
+
+async def test_transcript_without_vad_opens_a_reply_window(monkeypatch):
+    monkeypatch.setattr(gate_module, "REPLY_SECONDS", 4.0)  # Undo quiet for this window.
+    bridge, _ = await voiced("s")
+    bridge.operator_pause = 0
+    assert bridge.gate.may_speak()
+    assert bridge.operator_heard("probe", bridge.gate.epoch)
+    assert bridge.gate.state is State.REPLY_WINDOW
+    assert not bridge.gate.may_speak()
+    assert bridge._exchange[-1].text == "probe"
+
+
+async def test_transcript_from_a_stale_connection_is_ignored():
+    bridge, _ = await voiced("s")
+    before = list(bridge._exchange)
+    state = bridge.gate.state
+    assert bridge.operator_heard("x", 999) is False
+    assert bridge._exchange == before and bridge.gate.state is state

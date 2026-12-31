@@ -643,7 +643,7 @@ async def test_answer_catchup_once_across_workers() -> None:
     bridge.detach(second)
 
 
-async def test_hold_catchup_consumed_before_reconnect() -> None:
+async def test_hold_catchup_restored_when_connection_drops_before_it_played() -> None:
     bridge = Bridge(interval=0)
     first = Worker()
     bridge.attach(first)
@@ -654,6 +654,28 @@ async def test_hold_catchup_consumed_before_reconnect() -> None:
     assert len(first.frames) == 1
     assert not bridge._missed
     bridge.detach(first)
+    assert [i[1:4] for i in bridge._missed] == [("answer", "shop", "Finished.")]
+    second = Worker()
+    bridge.attach(second)
+    await bridge.replay()
+    assert len(second.frames) == 1 and "Finished" in second.frames[0].text
+    bridge.detach(second)
+
+
+async def test_hold_catchup_consumed_once_the_tap_confirms_playback() -> None:
+    bridge = Bridge(interval=0)
+    first = Worker()
+    bridge.attach(first)
+    await bridge.hold(None)
+    bridge._remember("answer", "shop", "Finished.")
+    await bridge.release()
+    await spoken(bridge)
+    assert len(first.frames) == 1
+    assert not bridge._missed
+    bridge.tts_requested("c", first.frames[0].text)
+    bridge.speech_completed("c")
+    bridge.detach(first)
+    assert not bridge._missed
     second = Worker()
     bridge.attach(second)
     await bridge.replay()

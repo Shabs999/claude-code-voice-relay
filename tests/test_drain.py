@@ -8,7 +8,7 @@ from pipecat.frames.frames import TTSSpeakFrame
 
 from test_bridge import Worker, spoken, voiced
 from voice_relay import gate as gate_module
-from voice_relay.bridge import Speech
+from voice_relay.bridge import Speech, Tracked
 from voice_relay.gate import Event
 
 
@@ -187,7 +187,7 @@ async def test_automatic_replay_is_dropped_by_hold():
 async def test_automatic_replay_queued_while_held_stays_silent():
     bridge, worker = await voiced("s")
     await bridge.hold(None)
-    bridge._contexts["c"] = ("auto", 1, False)
+    bridge._contexts["c"] = Tracked("auto", "auto", 1, False, restore=None)
     bridge.speech_interrupted("c")
     await spoken(bridge)
     assert texts(worker) == []

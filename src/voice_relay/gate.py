@@ -33,7 +33,9 @@ from pipecat.frames.frames import (
 
 REPLY_SECONDS = 4.0  # time for a reply to start after he stops or the bridge asks
 SETTLE_SECONDS = 1.5  # after the voice finished, a breath before project speech
-CAP_SECONDS = 20.0  # Dispatcher output pending but not one frame for this long: release, and say so
+# Dispatcher output pending but not one frame and not one LLM text for this long:
+# release, and say so
+CAP_SECONDS = 20.0
 OPERATOR_CAP_SECONDS = 120.0  # a user turn with no stop for this long: treat it as stopped
 
 
@@ -124,6 +126,16 @@ class SpeechGate:
         self._changed.set()
 
     # events
+
+    def activity(self, epoch: int | None = None) -> bool:
+        if not self.live(epoch):
+            logger.debug("speech gate: dropped activity from connection {} (live: {})",
+                         epoch, self.epoch)
+            return False
+        now = time.monotonic()
+        self._tick(now)
+        self._last_activity = now
+        return True
 
     def on(self, event: Event, epoch: int | None = None, context_id: str | None = None) -> bool:
         if not self.live(epoch):
