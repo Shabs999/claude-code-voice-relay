@@ -68,6 +68,17 @@ def launch() -> int:
     return 1
 
 
+def _no_transcripts(bridge):
+    def allow(record):
+        return not (
+            bridge is not None and bridge.wake is not None and bridge.wake.enabled
+            and (record["name"] or "").endswith("whisper.base_stt")
+            and record["message"].startswith("Transcription:")
+        )
+
+    return allow
+
+
 def lifespan(app: FastAPI, *, port: int, active: Callable[[], bool], bridge: Any = None) -> None:
     """Adds the log file, the tray process and the idle stop for the app's life."""
     outer = app.router.lifespan_context
@@ -76,7 +87,12 @@ def lifespan(app: FastAPI, *, port: int, active: Callable[[], bool], bridge: Any
     async def desktop(app: FastAPI) -> AsyncIterator[None]:
         from . import telegram
 
-        logger.add(LOG_FILE, level="DEBUG", rotation="20 MB", retention=2, enqueue=True)
+        # The runner installs a DEBUG stderr sink, redirected to start.log by launch().
+        if bridge is not None and bridge.wake is not None:
+            logger.remove()
+            logger.add(sys.stderr, level="DEBUG", filter=_no_transcripts(bridge))
+        logger.add(LOG_FILE, level="DEBUG", rotation="20 MB", retention=2, enqueue=True,
+                   filter=_no_transcripts(bridge))
         logging.getLogger("uvicorn.access").disabled = True  # the tray polls every 2 s
         tray = _tray(port)
         idle = asyncio.create_task(_idle_stop(active))

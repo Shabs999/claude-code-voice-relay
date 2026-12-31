@@ -298,6 +298,17 @@ def test_real_transport_order_bot_stopped_before_tts_stopped():
     assert g.state is State.SETTLING
 
 
+def test_pipecat_wake_facts_still_hold():
+    from pipecat.processors.frameworks.rtvi.processor import RTVIProcessor
+    from pipecat.turns.user_start import WakePhraseUserTurnStartStrategy as Strategy
+    from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+    assert "trigger_reset_aggregation" in getsource(Strategy._process_idle)
+    assert "timeout=self._timeout" in getsource(Strategy._timeout_task_handler)
+    assert "start" in UserTurnStrategies.__dataclass_fields__
+    assert callable(RTVIProcessor.send_server_message)
+
+
 def test_pipecat_facts_still_hold():
     src = getsource(BaseOutputTransport.MediaSender._audio_task_handler)
     assert src.index("self._handle_frame(frame)") < src.index("self._transport.push_frame(frame)")

@@ -22,6 +22,7 @@ from pipecat.services.llm_service import LLMService
 from pipecat.services.stt_service import STTService
 from pipecat.services.tts_service import TTSService
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
+from pipecat.turns.user_start import TranscriptionUserTurnStartStrategy, VADUserTurnStartStrategy
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.context.llm_context_summarization import (
@@ -296,12 +297,22 @@ def context(service: Service, *, window: int | None = None) -> LLMAssistantAggre
     )
 
 
-def turn() -> LLMUserAggregatorParams:
+def turn(*, wake=None, bridge=None, epoch=None) -> LLMUserAggregatorParams:
     """Silero finds speech, and smart-turn decides on the device when the operator is done."""
     stop = TurnAnalyzerUserTurnStopStrategy(turn_analyzer=LocalSmartTurnAnalyzerV3())
+    start = None
+    if wake is not None:
+        from .wake import WakeWord
+
+        start = [
+            WakeWord(wake=wake, bridge=bridge, epoch=epoch, phrases=["hey dispatcher"],
+                     timeout=wake.seconds),
+            VADUserTurnStartStrategy(),
+            TranscriptionUserTurnStartStrategy(),
+        ]
     return LLMUserAggregatorParams(
         vad_analyzer=SileroVADAnalyzer(),
-        user_turn_strategies=UserTurnStrategies(stop=[stop]),
+        user_turn_strategies=UserTurnStrategies(start=start, stop=[stop]),
         empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=SPOKE_OVER),
     )
 

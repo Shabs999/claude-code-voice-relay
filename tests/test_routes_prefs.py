@@ -57,3 +57,66 @@ async def test_installed_openai_service_applies_live_voice_and_speed() -> None:
     assert service._settings.voice == "coral"
     assert service._settings.speed == 1.75
     await service._client.close()
+
+
+def wake_client(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(settings, "problems", lambda: [])
+    monkeypatch.setattr(settings, "version", lambda: "test")
+    monkeypatch.setattr(settings, "environment", lambda: {})
+    app, bridge = FastAPI(), Bridge(interval=0)
+    bridge.wake = Mock(enabled=False, awake=True, seconds=20, dropped=3, set_by_voice=False)
+    routes.mount(app, bridge=bridge, microphone=Microphone(), prefs=routes.Prefs(),
+                 token="test-token", port=8001, poll=0)
+    return bridge, httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost:8001",
+        headers={"authorization": "Bearer test-token"},
+    )
+
+
+async def test_state_reports_wake(monkeypatch):
+    _, client = wake_client(monkeypatch)
+    async with client:
+        assert (await client.get("/desktop/state")).json()["wake"] == {
+            "enabled": False, "awake": True, "seconds": 20, "dropped": 3,
+        }
+
+
+async def test_prefs_wake_sets_by_voice(monkeypatch):
+    bridge, client = wake_client(monkeypatch)
+    body = {"speed": 1.5, "voice": "ash"}
+    async with client:
+        for invalid in ("yes", 1, None):
+            response = await client.post("/desktop/prefs", json=dict(body, wake=invalid))
+            assert response.status_code == 400
+        assert (await client.post("/desktop/prefs", json=dict(body, wake=True))).status_code == 204
+        assert bridge.wake.enabled and bridge.wake.set_by_voice
+
+
+async def test_reconnect_does_not_overwrite_a_voice_set_wake(monkeypatch):
+    bridge, client = wake_client(monkeypatch)
+    bridge.wake.enabled = bridge.wake.set_by_voice = True
+    async with client:
+        body = {"speed": 1.5, "voice": "ash"}
+        assert (await client.post("/desktop/prefs", json=body)).status_code == 204
+        assert (await client.get("/desktop/state")).json()["wake"]["enabled"]
+        assert bridge.wake.set_by_voice
+
+
+async def test_unmute_wakes(monkeypatch):
+    bridge, client = wake_client(monkeypatch)
+    async with client:
+        for muted in (True, False):
+            assert (await client.post("/desktop/mute", json={"muted": muted})).status_code == 204
+        bridge.wake.wake_up.assert_called_once_with("tap")
+
+
+async def test_target_wakes(monkeypatch):
+    bridge, client = wake_client(monkeypatch)
+    await bridge.link("s", "shop", "")
+    async with client:
+        for session in (None, "shop"):
+            response = await client.post("/desktop/target", json={"session": session})
+            assert response.status_code == 204
+        bridge.wake.wake_up.assert_called_once_with("tap")

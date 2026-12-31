@@ -265,6 +265,12 @@ def mount(
             {
                 "voice": bridge.voice(),
                 "muted": microphone.muted,
+                "wake": {
+                    "enabled": bridge.wake.enabled,
+                    "awake": bridge.wake.awake,
+                    "seconds": bridge.wake.seconds,
+                    "dropped": bridge.wake.dropped,
+                } if bridge.wake is not None else None,
                 "held": bridge.held(),
                 "held_until": (time.time() + bridge._hold_until - time.monotonic()
                                if bridge._hold_until not in (None, float("inf")) else None),
@@ -334,6 +340,8 @@ def mount(
         if not isinstance(muted, bool):
             raise HTTPException(400, "muted: expected true or false")
         microphone.muted = muted
+        if not muted and bridge.wake is not None:
+            bridge.wake.wake_up("tap")
         return Response(status_code=204)
 
     @app.post("/desktop/say")
@@ -470,6 +478,8 @@ def mount(
             )
         except ValueError as error:
             raise HTTPException(400, str(error)) from None
+        if session is not None and bridge.wake is not None:
+            bridge.wake.wake_up("tap")
         return Response(status_code=204)
 
     @app.post("/desktop/replay")
@@ -529,12 +539,17 @@ def mount(
             raise HTTPException(400, "speed: expected a number from 1.0 to 2.0")
         if voice not in VOICES:
             raise HTTPException(400, "voice: expected an OpenAI voice")
+        if "wake" in body and not isinstance(body["wake"], bool):
+            raise HTTPException(400, "wake: expected true or false")
         pause = body.get("pause")
         if pause is not None:
             if type(pause) not in (int, float) or not 0 <= pause <= 15:
                 raise HTTPException(400, "pause: expected a number from 0 to 15")
             bridge.operator_pause = float(pause)
             bridge._operator_pause_set = True
+        if "wake" in body and bridge.wake is not None:
+            bridge.wake.enabled = body["wake"]
+            bridge.wake.set_by_voice = True
         prefs.speed, prefs.voice = float(speed), voice
         await bridge.update_prefs(prefs.speed, voice)
         return Response(status_code=204)
