@@ -48,13 +48,15 @@ async def bot(runner_args: RunnerArguments) -> None:
     params = {"webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True)}
     transport = await create_transport(runner_args, params)
     llm = services.llm(current.llm, prompt=current.prompt)
+    user_params = services.turn()
     BRIDGE.register(llm, epoch)
+    BRIDGE.attach_turn(epoch, user_params.empty_user_turn)
 
     context = LLMContext(tools=ToolsSchema(standard_tools=list(TOOLS)))
     window = await services.window(current.llm)
     user, assistant = LLMContextAggregatorPair(
         context,
-        user_params=services.turn(),
+        user_params=user_params,
         assistant_params=services.context(current.llm, window=window),
     )
     pipeline = Pipeline(
