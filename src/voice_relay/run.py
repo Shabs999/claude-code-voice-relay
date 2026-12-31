@@ -22,11 +22,14 @@ from pipecat.workers.runner import WorkerRunner
 from . import desktop, routes, services, settings, web
 from .bridge import TOOLS, Bridge
 from .processors import Microphone, MuteGate, Preamble, SpokenReply, Synth, Tap
+from .wake import Wake, without_phrase
 
 IDLE_SECONDS = 3600.0  # a Claude Code turn can run for minutes in silence
 POLL_SECONDS = 25.0  # under the 30 s limit of a mod's HTTP call
 
 BRIDGE = Bridge(interval=30.0)
+WAKE = Wake()
+BRIDGE.wake = WAKE
 MICROPHONE = Microphone()
 PREFS = routes.Prefs()
 
@@ -34,6 +37,9 @@ PREFS = routes.Prefs()
 async def bot(runner_args: RunnerArguments) -> None:
     """Runs one voice session with the settings saved now. The runner calls it per client."""
     current = settings.load()
+    if not WAKE.set_by_voice:
+        WAKE.enabled = current.wake
+    WAKE.seconds = current.wake_seconds
     epoch = BRIDGE.gate.new_epoch()
     if current.tts.provider == "openai":
         current = replace(current, speed=PREFS.speed if PREFS.speed is not None else current.speed,
@@ -49,12 +55,13 @@ async def bot(runner_args: RunnerArguments) -> None:
     params = {"webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True)}
     transport = await create_transport(runner_args, params)
     llm = services.llm(current.llm, prompt=current.prompt)
-    user_params = services.turn()
     BRIDGE.register(llm, epoch)
-    BRIDGE.attach_turn(epoch, user_params.empty_user_turn)
 
     context = LLMContext(tools=ToolsSchema(standard_tools=list(TOOLS)))
     window = await services.window(current.llm)
+    user_params = services.turn(wake=WAKE, bridge=BRIDGE, epoch=epoch)
+    BRIDGE.attach_turn(epoch, user_params.empty_user_turn)
+    strategy = user_params.user_turn_strategies.start[0]
     user, assistant = LLMContextAggregatorPair(
         context,
         user_params=user_params,
@@ -77,12 +84,11 @@ async def bot(runner_args: RunnerArguments) -> None:
         ]
     )
     worker = PipelineWorker(
-        pipeline, idle_timeout_secs=IDLE_SECONDS, params=PipelineParams(enable_metrics=True)
+        pipeline, rtvi_observer_params=strategy.rtvi,
+        idle_timeout_secs=IDLE_SECONDS, params=PipelineParams(enable_metrics=True)
     )
 
-    @user.event_handler("on_user_turn_message_added")
-    async def _operator_said(aggregator, message) -> None:
-        BRIDGE.operator_heard(message.content, epoch)
+    watch_operator(user, worker, BRIDGE, epoch, strategy)
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
     await runner.add_workers(worker)
@@ -102,11 +108,27 @@ async def bot(runner_args: RunnerArguments) -> None:
     async def _on_client_disconnected(transport: object, client: object) -> None:
         await runner.cancel()
 
+    if BRIDGE.gate.epoch is None or epoch > BRIDGE.gate.epoch:
+        WAKE.strategy = strategy
     BRIDGE.attach(worker, epoch)
     try:
         await runner.run()
     finally:
         BRIDGE.detach(worker)
+        WAKE.pages.pop(epoch, None)
+        if WAKE.strategy is strategy:
+            WAKE.strategy = WAKE.pages.get(BRIDGE.gate.epoch)
+
+
+def watch_operator(user, worker, bridge, epoch, strategy):
+    user.add_event_handler("on_before_process_frame", strategy.before_aggregation)
+
+    @user.event_handler("on_user_turn_message_added")
+    async def _operator_said(aggregator, message) -> None:
+        if bridge.operator_heard(message.content, epoch) and bridge.wake.enabled:
+            await worker.rtvi.send_server_message({
+                "type": "heard", "text": without_phrase(message.content),
+            })
 
 
 def serve() -> None:

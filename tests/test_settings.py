@@ -84,3 +84,22 @@ def test_ears_flag_defaults_off_and_reads_on_off():
         assert settings.load({"VOICE_RELAY_EARS": value}).ears is False
     with pytest.raises(settings.SettingsError, match="VOICE_RELAY_EARS: expected on or off"):
         settings.load({"VOICE_RELAY_EARS": "maybe"})
+
+
+def test_settings_wake_defaults_off_and_seconds_in_range(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(settings, "prompt", lambda: "")
+    default = settings.load({})
+    assert default.wake is False and default.wake_seconds == 20
+    for value in ("on", "1", "TRUE", "yes"):
+        assert settings.load({"VOICE_RELAY_WAKE": value}).wake
+    for value in ("off", "0", "false", "no", ""):
+        assert not settings.load({"VOICE_RELAY_WAKE": value}).wake
+    with pytest.raises(settings.SettingsError, match="expected on or off"):
+        settings.load({"VOICE_RELAY_WAKE": "sometimes"})
+    for seconds in (5, 120):
+        assert settings.load({"VOICE_RELAY_WAKE_SECONDS": str(seconds)}).wake_seconds == seconds
+    for value in ("4.9", "121", "nan"):
+        with pytest.raises(settings.SettingsError):
+            settings.load({"VOICE_RELAY_WAKE_SECONDS": value})

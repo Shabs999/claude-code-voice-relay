@@ -92,6 +92,8 @@ FIELDS = (
     "VOICE_RELAY_CATCHUP_SECONDS",
     "VOICE_RELAY_OPERATOR_PAUSE",
     "VOICE_RELAY_EARS",
+    "VOICE_RELAY_WAKE",
+    "VOICE_RELAY_WAKE_SECONDS",
 )
 SECRETS = (*KEYS.values(), "VOICE_RELAY_STT_KEY", "VOICE_RELAY_LLM_KEY", "VOICE_RELAY_TTS_KEY")
 SERVERS = (SERVER, *APPS)  # their key comes from VOICE_RELAY_<STAGE>_KEY
@@ -128,6 +130,8 @@ class Settings:
     speed: float
     operator_pause: float
     ears: bool
+    wake: bool
+    wake_seconds: float
 
 
 def environment() -> dict[str, str]:
@@ -149,6 +153,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         narration_seconds=_number(env, "VOICE_RELAY_NARRATION_SECONDS", 30.0, 10.0, 300.0),
         speed=_number(env, "VOICE_RELAY_TTS_SPEED", 1.0, 0.7, 2.0),  # OpenAI accepts up to 4.0; 2.0 is our ceiling
         ears=_flag(env, "VOICE_RELAY_EARS"),
+        wake=_flag(env, "VOICE_RELAY_WAKE"),
+        wake_seconds=_number(env, "VOICE_RELAY_WAKE_SECONDS", 20.0, 5.0, 120.0),
         operator_pause=_number(env, "VOICE_RELAY_OPERATOR_PAUSE", 4.0, 0.0, 15.0),
     )
 

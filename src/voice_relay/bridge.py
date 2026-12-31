@@ -144,7 +144,17 @@ SET_PAUSE = FunctionSchema(
     properties={"seconds": {"type": "number", "description": "Seconds from 0 to 15"}},
     required=[],
 )
-TOOLS = (SEND_TASK, ABORT_TURN, OPEN_SESSION, HOLD_UPDATES, RESUME_UPDATES, SET_PAUSE)
+SLEEP = FunctionSchema(
+    name="sleep", description="The operator says go to sleep, that's all, quiet or stop listening.",
+    properties={}, required=[],
+)
+SET_WAKE = FunctionSchema(
+    name="set_wake", description="Require Hey Dispatcher to wake, or always listen.",
+    properties={"enabled": {"type": "boolean"}}, required=["enabled"],
+)
+TOOLS = (
+    SEND_TASK, ABORT_TURN, OPEN_SESSION, HOLD_UPDATES, RESUME_UPDATES, SET_PAUSE, SLEEP, SET_WAKE,
+)
 
 
 def split_answer(text: str) -> tuple[str, str]:
@@ -246,6 +256,7 @@ class Bridge:
 
     def __init__(self, *, interval: float, linked_delay: float = 5.0) -> None:
         # interval is accepted for older callers; progress is never narrated.
+        self.wake = None
         self.sessions = Sessions()
         self._linked_delay = linked_delay
         self._linked_said: str | None = None
@@ -473,9 +484,34 @@ class Bridge:
         self._gag = True
         await params.result_callback(message + " Say nothing.")
 
+    async def _sleep(self, params: FunctionCallParams) -> None:
+        if self.wake is not None:
+            self.wake.sleep()
+        message = "Going to sleep." if self.wake and self.wake.enabled else "Wake phrase is off."
+        await self.say(message)
+        self._gag = True
+        await params.result_callback(message + " Say nothing.")
+
+    async def _set_wake(self, params: FunctionCallParams) -> None:
+        enabled = params.arguments.get("enabled")
+        if not isinstance(enabled, bool) or self.wake is None:
+            await params.result_callback("not set: wake requires a boolean and a voice link")
+            return
+        self.wake.enabled = enabled
+        self.wake.set_by_voice = True
+        message = "Wake phrase on." if enabled else "Wake phrase off."
+        await self.say(message)
+        self._gag = True
+        await params.result_callback(message + " Say nothing.")
+
     def operator_heard(self, text: str, epoch: int | None = None) -> bool:
         if not self.live(epoch):
             return False
+        if self.wake is not None and self.wake.enabled:
+            # Pipecat copies the text before running turn-start strategies.
+            from .wake import without_phrase
+
+            text = without_phrase(text)
         self.operator_said(text)
         self.gate.on(Event.ASKED, epoch)
         return True
@@ -549,6 +585,8 @@ class Bridge:
         worker = self._worker
         if worker is None:
             return False
+        if self.wake is not None:
+            self.wake.wake_up("typed")
         self.operator_said(text, typed=True)
         await worker.queue_frame(
             LLMMessagesAppendFrame(messages=[{"role": "user", "content": text}], run_llm=True)
@@ -580,6 +618,8 @@ class Bridge:
         self._join = False
 
     def dispatcher_said(self, text: str, cut: bool = False) -> None:
+        if self.wake is not None and not self._gag:
+            self.wake.wake_up("reply")
         self._finish_exchange(text, cut)
 
     def dispatcher_silent(self, cut: bool = False) -> None:
@@ -614,6 +654,14 @@ class Bridge:
         llm.register_function(HOLD_UPDATES.name, guarded(self._hold_updates))
         llm.register_function(RESUME_UPDATES.name, guarded(self._resume_updates))
         llm.register_function(SET_PAUSE.name, guarded(self._set_pause))
+        llm.register_function(SLEEP.name, guarded(self._sleep))
+        llm.register_function(SET_WAKE.name, guarded(self._set_wake))
+
+    def room_talking(self, talking: bool, epoch: int | None) -> None:
+        if talking:
+            self.operator_started(epoch)
+        else:
+            self.operator_stopped(epoch)
 
     def attach_turn(self, epoch: int, config: EmptyUserTurnConfig) -> None:
         config.interrupted_prompt = SPOKE_OVER
@@ -1163,6 +1211,8 @@ class Bridge:
         self._missed = deque(
             (i for i in self._missed if i[1:4] != ("answer", session.name, spoken)), maxlen=500,
         )
+        if self.wake is not None and origin in ("", "voice"):
+            self.wake.wake_up("answer")
         self._enqueue(Speech("answer", self._named(session, spoken),
                              missed=("answer", session.name, spoken), feed_id=event.id))
         return True

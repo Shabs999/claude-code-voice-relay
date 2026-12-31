@@ -93,6 +93,9 @@ body.talking #talk > * { pointer-events: auto; }
 @keyframes pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--brand) 45%, transparent); } to { box-shadow: 0 0 0 12px transparent; } }
 @media (prefers-reduced-motion: reduce) { .mic { animation: none !important; } }
 .prefs { display: flex; gap: 6px; }
+.talk-bar.wrap { flex-wrap: wrap; gap: 6px 8px; max-height: none; }
+.talk-bar.wrap .talk-end { width: 100%; justify-content: space-between; margin-left: 0; }
+.talk-bar.wrap .prefs { flex-wrap: wrap; gap: 4px; }
 .talk-bar .prefs .chip { min-width: 0; min-height: 28px; padding: 2px 8px; font-size: var(--wa-font-size-xs); }
 .status { font-weight: var(--wa-font-weight-semibold); font-size: var(--wa-font-size-s); white-space: nowrap; }
 .hint { color: var(--wa-color-text-quiet); font-size: var(--wa-font-size-xs); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -268,7 +271,7 @@ body.talking main { padding-bottom: 0; }
           <div class="hint" id="hint"></div>
         </div>
         <div class="talk-end">
-          <div class="prefs"><button class="chip" id="speed" aria-label="Speech speed"></button><button class="chip" id="voice" aria-label="Voice"></button><button class="chip" id="pause" aria-label="Pause before it speaks"></button><button class="chip" id="reload" aria-label="Reload page" title="Reload page" onclick="location.reload()">↻</button></div>
+          <div class="prefs"><button class="chip" id="speed" aria-label="Speech speed"></button><button class="chip" id="voice" aria-label="Voice"></button><button class="chip" id="pause" aria-label="Pause before it speaks"></button><button class="chip hidden" id="listen" aria-label="Listen mode" title="All speech still goes to the transcription provider." disabled></button><button class="chip" id="reload" aria-label="Reload page" title="Reload page" onclick="location.reload()">↻</button></div>
         </div>
       </div>
       <div class="sound-row"><wa-button id="sound" class="hidden" size="s" variant="brand" appearance="outlined">Allow sound</wa-button></div>
@@ -331,6 +334,7 @@ const FEED_REPLAY_KINDS = new Set(["answer", "waiting", "update"]);
 const speeds = [1, 1.25, 1.5, 1.75, 2];
 const voices = ["alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer", "verse"];
 const pauses = [1, 2, 3, 4, 5, 6, 8, 10];
+let listenMode = false, awake = false, wakeSupported = false;
 let speed = 1.5, voice = "ash", pause = 4;
 try {
   const savedSpeed = Number(localStorage.getItem("voice-relay.speed"));
@@ -341,6 +345,11 @@ try {
 function renderPrefs() {
   $("speed").textContent = `${speed.toFixed(2).replace(/0$/, "")}×`;
   $("voice").textContent = voice;
+  $("listen").textContent = listenMode ? "Listen: Hey Dispatcher" : "Listen: always";
+  $("listen").disabled = !wakeSupported;
+  $("listen").classList.toggle("hidden", !wakeSupported);
+  document.querySelector(".talk-bar").classList.toggle("wrap", wakeSupported);
+  $("listen").setAttribute("aria-pressed", String(listenMode));
   $("pause").textContent = `${pause} s`;
 }
 renderPrefs();
@@ -938,7 +947,13 @@ async function openConnection(replace, reason) {
         audio.srcObject = new MediaStream([track]);
         ensureAudioPlaying("track");
       },
-      onUserTranscript(data) { if (data.final && data.text.trim()) say("you", data.text); },
+      onUserTranscript(data) {
+        if (listenMode) return;
+        if (data.final && data.text.trim()) say("you", data.text);
+      },
+      onServerMessage(data) {
+        if (data?.type === "heard" && listenMode && data.text?.trim()) say("you", data.text);
+      },
       onBotOutput(data) {  // one message per segment when new, more as its words are spoken
         if ((data.spoken_status ?? "new") === "new" && data.aggregated_by !== "word" && data.text.trim()) say("agent", data.text);
       },
@@ -996,7 +1011,7 @@ function show(phase) {
     off: ["Not connected", $("hint").textContent || "Tap to connect.", "Connect"],
     muted: ["Muted", "Tap to unmute.", "Unmute"],
     speaking: ["Speaking", "Talk over it to pause it; it plays again after you.", "Mute"],
-    listening: ["Listening", "Tap to mute.", "Mute"],
+    listening: [listenMode && !awake ? "Asleep — say Hey Dispatcher" : "Listening", "Tap to mute.", "Mute"],
   }[now];
   $("mic").dataset.state = now;
   $("mic").setAttribute("aria-label", label);
@@ -1343,11 +1358,13 @@ async function poll() {
       earsNote("ears-hold", earsOut ? "out" : "in");
       show();
     }
+    wakeSupported = !!now.wake;
+    listenMode = !!now.wake?.enabled;
+    awake = !!now.wake?.awake;
     const serverPause = now.prefs?.pause;
-    if (typeof serverPause === "number" && serverPause !== pause) {
-      pause = serverPause;
-      renderPrefs();
-    }
+    if (typeof serverPause === "number") pause = serverPause;
+    renderPrefs();
+    if (connected && !connecting && !muted) show();
     if ((serverBoot !== undefined && serverBoot !== now.boot) || now.feed_last < feedLast) {
       feedLast = 0; feedVersion = 0;
       $("log").querySelectorAll("[data-id]").forEach(node => node.remove());
@@ -1631,7 +1648,19 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { if (connected && !muted) void muteHere(); }
   else onPageReturn("visible");
 });
-for (const id of ["speed", "voice", "pause"]) $(id).addEventListener("click", async () => {
+for (const id of ["speed", "voice", "pause", "listen"]) $(id).addEventListener("click", async () => {
+  if (id === "listen") {
+    if (!wakeSupported) return;
+    const nextMode = !listenMode;
+    try {
+      await desktopApi("/desktop/prefs", { speed, voice, pause, wake: nextMode });
+      listenMode = nextMode;
+      awake = false;
+      renderPrefs();
+      if (connected) show();
+    } catch { $("hint").textContent = "Could not change listen mode."; }
+    return;
+  }
   if (id === "speed") speed = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
   else if (id === "voice") voice = voices[(voices.indexOf(voice) + 1) % voices.length];
   else pause = pauses.find(p => p > pause) ?? pauses[0];
