@@ -91,6 +91,7 @@ FIELDS = (
     "VOICE_RELAY_IDLE_SECONDS",
     "VOICE_RELAY_CATCHUP_SECONDS",
     "VOICE_RELAY_OPERATOR_PAUSE",
+    "VOICE_RELAY_EARS",
 )
 SECRETS = (*KEYS.values(), "VOICE_RELAY_STT_KEY", "VOICE_RELAY_LLM_KEY", "VOICE_RELAY_TTS_KEY")
 SERVERS = (SERVER, *APPS)  # their key comes from VOICE_RELAY_<STAGE>_KEY
@@ -126,6 +127,7 @@ class Settings:
     narration_seconds: float
     speed: float
     operator_pause: float
+    ears: bool
 
 
 def environment() -> dict[str, str]:
@@ -146,6 +148,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         quiet_minutes=_number(env, "VOICE_RELAY_QUIET_MINUTES", 15.0, 0.0, 240.0),
         narration_seconds=_number(env, "VOICE_RELAY_NARRATION_SECONDS", 30.0, 10.0, 300.0),
         speed=_number(env, "VOICE_RELAY_TTS_SPEED", 1.0, 0.7, 2.0),  # OpenAI accepts up to 4.0; 2.0 is our ceiling
+        ears=_flag(env, "VOICE_RELAY_EARS"),
         operator_pause=_number(env, "VOICE_RELAY_OPERATOR_PAUSE", 4.0, 0.0, 15.0),
     )
 
@@ -297,6 +300,17 @@ def _choice(env: Mapping[str, str], name: str, options: tuple[str, ...]) -> str:
     if value not in options:
         raise SettingsError(f"{name}: expected one of {', '.join(options)}, got another value")
     return value
+
+
+def _flag(env: Mapping[str, str], name: str, default: bool = False) -> bool:
+    value = _text(env, name).lower()
+    if not value:
+        return default
+    if value in ("on", "1", "true", "yes"):
+        return True
+    if value in ("off", "0", "false", "no"):
+        return False
+    raise SettingsError(f"{name}: expected on or off")
 
 
 def _number[N: (int, float)](env: Mapping[str, str], name: str, default: N, low: N, high: N) -> N:

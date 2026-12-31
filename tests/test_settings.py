@@ -72,3 +72,15 @@ def test_quiet_minutes() -> None:
         assert settings.problems({"VOICE_RELAY_QUIET_MINUTES": value}) == [
             "VOICE_RELAY_QUIET_MINUTES: expected a number from 0.0 to 240.0, got one outside"
         ]
+
+
+def test_ears_flag_defaults_off_and_reads_on_off():
+    import pytest
+
+    assert settings.load({}).ears is False
+    for value in ("on", "1", "true", "YES"):
+        assert settings.load({"VOICE_RELAY_EARS": value}).ears is True
+    for value in ("", "off", "0", "false", "NO"):
+        assert settings.load({"VOICE_RELAY_EARS": value}).ears is False
+    with pytest.raises(settings.SettingsError, match="VOICE_RELAY_EARS: expected on or off"):
+        settings.load({"VOICE_RELAY_EARS": "maybe"})

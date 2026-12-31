@@ -429,3 +429,13 @@ def test_pipecat_tts_audio_carries_context_and_transport_takes_any_stop():
     route = getsource(BaseOutputTransport._handle_frame)
     assert ("elif isinstance(frame, TTSStoppedFrame):\n"
             "            await sender.handle_tts_stopped(frame)") in route
+
+
+def test_pipecat_interruption_worker_frame_becomes_an_interruption():
+    import pipecat.pipeline.worker as worker_module
+    from pipecat.frames.frames import InterruptionWorkerFrame, WorkerSystemFrame
+
+    source = getsource(worker_module)
+    assert "elif isinstance(frame, InterruptionWorkerFrame):" in source
+    assert "await self._pipeline.queue_frame(InterruptionFrame())" in source
+    assert issubclass(InterruptionWorkerFrame, WorkerSystemFrame)

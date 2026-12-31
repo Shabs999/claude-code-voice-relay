@@ -43,6 +43,7 @@ async def bot(runner_args: RunnerArguments) -> None:
     BRIDGE.speed = current.speed
     BRIDGE.tts_provider = current.tts.provider
     BRIDGE.quiet_seconds = current.quiet_minutes * 60
+    BRIDGE.ears_enabled = current.ears
     if not BRIDGE._operator_pause_set:
         BRIDGE.operator_pause = current.operator_pause
     params = {"webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True)}
