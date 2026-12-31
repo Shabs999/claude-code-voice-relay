@@ -15,6 +15,13 @@ from .sessions import Session
 FEED_MAX = 300
 SPOKEN_MAX = 600
 OPTION_PATTERN = re.compile(r"^(\d+)\.\s+\S")
+# Keep 24/7, and/or, yes/no, 12/31 and A/B. Strip /tmp/a, ~/x/y, ./run.sh,
+# ../up, src/main.py, docs/build/spec.md, C:\Users\me and a\b\c.
+NOTE_URL_OR_PATH = re.compile(
+    r"(?i)https?://\S+|(?<!\S)[(\[\"']?(?:"
+    r"(?:~|\.{1,2})?/\S+|[a-z]:\\\S+|"
+    r"[^\s/\\]*[/\\](?:[^\s/\\]*[/\\]\S*|[^\s/\\]+\.\w+\S*))"
+)
 FeedKind = Literal["answer", "waiting", "update", "you"]
 REPLAY_KINDS = frozenset({"answer", "waiting", "update"})
 
@@ -41,7 +48,7 @@ def voice_note_text(text: str) -> str:
         r"(?m)^[ \t]*(?:(?:Run|run) )?(?:\$ |(?:git|npm|pip|python3?|curl|uv|pytest|bash) )[^\n]*",
         "", clean,
     )
-    clean = re.sub(r"(?i)https?://\S+|(?<!\w)(?:[\w.~:-]+)?[/\\][^\s]+", "", clean)
+    clean = NOTE_URL_OR_PATH.sub("", clean)
     if clean == source and len(clean) <= SPOKEN_MAX:
         return clean
     notice = "Details are in the message."
@@ -49,7 +56,7 @@ def voice_note_text(text: str) -> str:
     clean = " ".join(clean.split())
     if len(clean) > room:
         end = max((m.end() for m in re.finditer(r"[.!?](?=\s|$)", clean) if m.end() <= room),
-                  default=0)
+                  default=max(0, clean.rfind(" ", 0, room)))
         clean = clean[:end]
     return f"{clean} {notice}".strip()
 

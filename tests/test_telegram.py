@@ -2077,3 +2077,47 @@ async def test_edited_ignored(monkeypatch, tmp_path):
     assert bridge.sessions["sid"].commands.empty()
     assert not api.calls
     assert door.map.offset == 3
+
+
+def test_note_keeps_slashed_words():
+    words = "Runs 24/7 and/or works, yes/no by 12/31. A/B test."
+    assert telegram.voice_note_text(words) == words
+    paths = (r"Saved /tmp/a ~/x/y ./run.sh ../up src/main.py docs/build/spec.md "
+             r"C:\Users\me a\b\c Done.")
+    assert telegram.voice_note_text(paths) == "Saved Done. Details are in the message."
+
+
+def test_note_without_a_sentence_end_keeps_words():
+    text = telegram.voice_note_text("- " + "item " * 200)
+    notice = " Details are in the message."
+    assert text.endswith(notice)
+    assert text.startswith("- item item")
+    assert len(text) <= 600
+    assert all(word in {"-", "item"} for word in text.removesuffix(notice).split())
+    assert telegram.voice_note_text("x" * 700) == notice.strip()
+
+
+def test_failed_queue_has_its_own_cap(monkeypatch, tmp_path):
+    door, _, _ = _door(monkeypatch, tmp_path)
+    monkeypatch.setattr(telegram, "DND_FAILED_MAX", 2)
+    door.map.queue_dnd({"text": "r1"})
+    for text in ("f1", "f2", "f3"):
+        door.map.queue_dnd({"text": text, "failed": True})
+    assert [i["text"] for i in door.map.dnd_queue] == ["r1", "f2", "f3"]
+    assert door.map.dnd_dropped == 1
+    monkeypatch.setattr(telegram, "DND_QUEUE_MAX", 1)
+    door.map.queue_dnd({"text": "r2"})
+    assert [i["text"] for i in door.map.dnd_queue] == ["f2", "f3", "r2"]
+    assert door.map.dnd_dropped == 2
+
+
+async def test_permission_text_names_the_tool(monkeypatch, tmp_path):
+    hook = (Path(__file__).parents[1] / "hooks/register.ts").read_text()
+    phrases = ("edit a file", "read a file", "fetch a page", "start a helper", "run a command: ")
+    for phrase in phrases:
+        assert phrase in hook
+    assert "approve an action ${detail}" not in hook
+    door, bridge, api = _door(monkeypatch, tmp_path)
+    await _link(bridge)
+    await door.on_waiting(bridge.sessions["sid"], "edit a file src/foo.py")
+    assert api.calls[-1][1]["text"] == "<b>shop</b> is waiting on you: edit a file src/foo.py"

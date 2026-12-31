@@ -45,6 +45,7 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 TELEGRAM_MAX_BYTES = 20 * 1024 * 1024
 DND_QUEUE_MAX = 50
+DND_FAILED_MAX = 200
 ALBUM_WAIT = 2.0
 TTS_SPOKEN_MAX = 600
 DND_SUMMARY = 300
@@ -247,10 +248,14 @@ class MapStore:
 
     def queue_dnd(self, item: dict[str, Any]) -> None:
         self.dnd_queue.append(item)
-        regular = [i for i, entry in enumerate(self.dnd_queue) if not entry.get("failed")]
-        dropped = max(0, len(regular) - DND_QUEUE_MAX)
-        for index in reversed(regular[:dropped]):
-            self.dnd_queue.pop(index)
+        dropped = 0
+        for failed, limit in ((False, DND_QUEUE_MAX), (True, DND_FAILED_MAX)):
+            indices = [i for i, entry in enumerate(self.dnd_queue)
+                       if bool(entry.get("failed")) == failed]
+            excess = max(0, len(indices) - limit)
+            for index in reversed(indices[:excess]):
+                self.dnd_queue.pop(index)
+            dropped += excess
         if dropped:
             self.dnd_dropped += dropped
             logger.info("telegram: dnd queue dropped {} oldest", dropped)

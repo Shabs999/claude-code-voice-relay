@@ -183,7 +183,7 @@ export const register: Register = (on, options) => {
       const line = typeof command === 'string' ? command.split('\n')[0] : undefined
       const action = line !== undefined
         ? `run a command: ${line.length > 200 ? line.slice(0, 200) + '…' : line}`
-        : `approve an action ${detail}`.trim()
+        : `${verb(e.tool_name)} ${detail}`.trim()
       void call($, link, '/claude/waiting', { action }).catch(() => undefined)
     }
     return decided
@@ -377,6 +377,23 @@ function progress(text: string, uses: readonly { name: string; input: unknown }[
   const said = text.trim().slice(0, LINE_CHARS)
   const tools = uses.map(use => `${use.name} ${target(use.input)}`.trim()).join(', ')
   return [said, tools && `tools: ${tools}`].filter(part => part !== '').join(' | ')
+}
+
+function verb(tool: unknown): string {
+  switch (tool) {
+    case 'Edit':
+    case 'Write':
+    case 'MultiEdit':
+    case 'NotebookEdit': return 'edit a file'
+    case 'Read': return 'read a file'
+    case 'Glob':
+    case 'Grep': return 'search files'
+    case 'WebFetch': return 'fetch a page'
+    case 'WebSearch': return 'search the web'
+    case 'Agent':
+    case 'Task': return 'start a helper'
+    default: return typeof tool === 'string' && tool.trim() ? `use ${tool.trim()}` : 'approve an action'
+  }
 }
 
 function target(input: unknown): string {
