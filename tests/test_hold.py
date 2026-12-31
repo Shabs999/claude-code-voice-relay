@@ -211,3 +211,48 @@ async def test_hold_blocks_pending_speaker_and_fallback(bridge, monkeypatch):
     await bridge.release()
     await spoken(bridge)
     assert len(worker.frames) == 1
+
+
+async def test_overflow_keeps_order_and_nothing_is_lost(bridge):
+    worker = Worker()
+    bridge._worker = worker
+    sessions = [bridge.sessions.link(f"s{i}", f"s{i}", "")[0] for i in range(12)]
+    answers = [f"result {i:02}" for i in range(12)]
+    await bridge.hold(None)
+    for session, answer in zip(sessions, answers, strict=True):
+        await bridge.answer(session, answer)
+    await bridge.waiting(sessions[0], "approve it")
+    await bridge.release()
+    await spoken(bridge)
+    first, = texts(worker)
+    assert len(bridge._missed) == 3
+    assert first.endswith("and 3 more next time.")
+    assert first.count("result ") == 9
+    assert first.index("approve it") < first.index("result ")
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("catch-up coming Say nothing.")
+    await spoken(bridge)
+    _, second = texts(worker)
+    assert second.count("result ") == 3
+    assert not bridge._missed
+    for text, expected in ((first, answers[:9]), (second, answers[9:])):
+        positions = [text.index(answer) for answer in expected]
+        assert positions == sorted(positions)
+    assert all((first + second).count(item) == 1 for item in ["approve it", *answers])
+
+
+async def test_resume_tool_briefs_pending_items_when_nothing_is_held(bridge):
+    worker = Worker()
+    bridge._worker = worker
+    bridge._remember("answer", "one", "x")
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("catch-up coming Say nothing.")
+    await spoken(bridge)
+    first, = texts(worker)
+    assert first.startswith("While you were away") and "one: x." in first
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_with("nothing was held Say nothing.")
+    await spoken(bridge)
+    assert texts(worker) == [first]

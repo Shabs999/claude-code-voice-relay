@@ -206,6 +206,7 @@ class Speech:
     replayed: bool = False
     items: deque | None = None
     restore: Callable[[], None] | None = None
+    unheard_cuts: int = 0
 
     at: float = field(default_factory=lambda: time.monotonic())
     wall: float = field(default_factory=lambda: time.time())
@@ -226,6 +227,8 @@ class Delivery:
     failed: str | None = None
     seq: int = 0
     speed: float = 1.0
+    began: bool = False
+    unheard_cuts: int = 0
 
 
 def _heard(d: Delivery) -> bool:
@@ -318,7 +321,7 @@ class Bridge:
         if time.monotonic() >= self._hold_until:
             items = self._clear_hold()
             if items:
-                self._enqueue(Speech("catchup", self._briefing(items), items=items))
+                self._enqueue(self._catchup(items))
             return False
         return True
 
@@ -334,7 +337,7 @@ class Bridge:
         for item in self._queue:
             if isinstance(item, Update):
                 self._remember_update(item)
-            elif item.kind == "replay" and not item.replayed:
+            elif item.kind == "replay" and not item.replayed and item.restore is None:
                 kept.append(item)
             elif restore := self._payload(item):
                 restore()
@@ -367,7 +370,7 @@ class Bridge:
         if self._worker is None:
             self._remember_items(items)
             return False
-        self._enqueue(Speech("catchup", self._briefing(items), items=items))
+        self._enqueue(self._catchup(items))
         return True
 
     async def release(self) -> bool:
@@ -397,8 +400,17 @@ class Bridge:
 
     async def _resume_updates(self, params: FunctionCallParams) -> None:
         released = await self.release()
-        message = "released, catch-up coming" if released else "nothing was held"
-        await self.say(message)
+        if released:
+            message = "released, catch-up coming"
+            await self.say(message)
+        else:
+            self._prune_missed()
+            if self._missed and self._worker is not None:
+                self._replayed_worker = None
+                await self.replay()
+                message = "catch-up coming"
+            else:
+                message = "nothing was held"
         self._gag = True
         await params.result_callback(message + " Say nothing.")
 
@@ -589,7 +601,7 @@ class Bridge:
             return await self.say(item.text)
         self._delivery_id += 1
         d = Delivery(self._delivery_id, item.text, item.feed_id, item.replayed,
-                     restore, self.gate.epoch, speed=self.speed)
+                     restore, self.gate.epoch, speed=self.speed, unheard_cuts=item.unheard_cuts)
         self._ledger[d.id] = d
         ok = await self.say(item.text, delivery=d)
         # A page change during queue_frame may already have released this delivery.
@@ -645,6 +657,10 @@ class Bridge:
         if d := self._playing(context_id):
             d.produced = seconds
 
+    def audio_began(self, context_id: str | None, epoch: int | None = None) -> None:
+        if d := self._playing(context_id):
+            d.began = True
+
     def audio_written(self, context_id: str | None, seconds: float) -> None:
         if d := self._playing(context_id):
             d.written = seconds
@@ -697,22 +713,29 @@ class Bridge:
         # A sent frame can still reach its inline TTS request after the interruption.
         cut = [d for d in self._ledger.values()
                if d.state == "playing" and (epoch is None or d.epoch == epoch)]
+        counts = {d.id: d.began or d.unheard_cuts >= 3 for d in cut}
         for d in cut:
             del self._ledger[d.id]
         logger.info(
-            "replay-once: barge-in cut {} tracked item(s), {} already replayed",
-            len(cut), sum(d.replayed for d in cut),
+            "replay-once: barge-in cut {} tracked item(s), {} already replayed, "
+            "{} cut before any sample was heard",
+            len(cut), sum(d.replayed for d in cut), sum(not d.began for d in cut),
         )
         if self._worker is None or not self.live(epoch):
             for d in cut:
-                if d.restore and (self._worker is None or not d.replayed):
+                if d.restore and (self._worker is None or not d.replayed or not counts[d.id]):
                     d.restore()
             return
-        replays = [
-            Speech("replay", d.text, feed_id=d.feed_id, replayed=True,
-                   restore=d.restore)
-            for d in cut if not d.replayed
-        ]
+        replays = []
+        for d in cut:
+            if counts[d.id] and d.replayed:
+                continue
+            # Keep the exhausted allowance on a forced replay so the next cut ends it.
+            replays.append(Speech(
+                "replay", d.text, feed_id=d.feed_id, restore=d.restore,
+                replayed=d.replayed or counts[d.id],
+                unheard_cuts=d.unheard_cuts if counts[d.id] else d.unheard_cuts + 1,
+            ))
         if replays:
             self._queue[:0] = replays
             if self._speaker is None or self._speaker.done():
@@ -970,7 +993,7 @@ class Bridge:
                 remaining: list[Update | Speech] = []
                 for item in self._queue:
                     if isinstance(item, Speech) and item.kind in {"replay", "note"}:
-                        if not item.replayed:
+                        if item.restore is None and not item.replayed:
                             await self.deliver(item)
                         elif item.restore:
                             item.restore()
@@ -1411,23 +1434,26 @@ class Bridge:
         pending = [*self._missed, (at, kind, name, text, wall)]
         self._missed = deque(sorted(pending, key=lambda i: i[0]), maxlen=500)
 
-    def _briefing(self, items: Any) -> str:
-        lines = []
+    def _catchup(self, items: deque) -> Speech:
+        ordered = sorted(items, key=lambda item: item[4])
+        pairs = []
         for kinds in (
             ("waiting", "update-needs-you"),
             ("update-milestone",),  # raw progress lines (tool calls) are never spoken
             ("answer", "update-done"),
         ):
-            lines.extend(
-                f"{time.strftime('%-I:%M %p', time.localtime(wall))}, {name}: "
-                f"{text.rstrip('.')}."
-                for _, kind, name, text, wall in sorted(items, key=lambda item: item[4])
-                if kind in kinds
-            )
-        spoken = "While you were away: " + " ".join(lines[:10])
-        if len(lines) > 10:
-            spoken += f" and {len(lines) - 10} more in the transcript."
-        return spoken
+            for item in ordered:
+                _, kind, name, text, wall = item
+                if kind in kinds:
+                    when = time.strftime("%-I:%M %p", time.localtime(wall))
+                    pairs.append((item, f"{when}, {name}: {text.rstrip('.')}."))
+        spoken = pairs[:10]
+        rest = deque(item for item, _ in pairs[10:])
+        text = "While you were away: " + " ".join(line for _, line in spoken)
+        if rest:
+            text += f" and {len(rest)} more next time."
+            self._remember_items(rest)
+        return Speech("catchup", text, items=deque(item for item, _ in spoken))
 
     async def replay(self) -> None:
         """Called after the client-ready greeting has been queued."""
@@ -1441,7 +1467,7 @@ class Bridge:
             if kind in {"answer", "waiting", "update-needs-you", "update-milestone", "update-done"}:
                 self._current = next((s for s in self.sessions.live() if s.name == name),
                                      self._current)
-        self._enqueue(Speech("catchup", self._briefing(items), items=items))
+        self._enqueue(self._catchup(items))
         # Give an idle drain its turn without blocking client-ready on a closed gate.
         await asyncio.sleep(0)
 

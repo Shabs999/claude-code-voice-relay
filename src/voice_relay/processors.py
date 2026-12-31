@@ -18,6 +18,7 @@ from pipecat.frames.frames import (
     LLMThoughtTextFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
     UserStartedSpeakingFrame,
 )
@@ -108,11 +109,23 @@ class Synth(_Bucket):
 class Tap(_Bucket):
     """After re-chunking, only successful writes arrive. Audio has no context ID."""
 
+    def __init__(self, bridge, epoch: int | None = None) -> None:
+        super().__init__(bridge, epoch)
+        self._context: str | None = None
+
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if direction is FrameDirection.DOWNSTREAM:
-            if isinstance(frame, TTSAudioRawFrame):
+            # Starts and audio share the transport's ordered audio queue.
+            if isinstance(frame, TTSStartedFrame):
+                self._context = frame.context_id
+            elif isinstance(frame, TTSAudioRawFrame):
+                if self._context is not None:
+                    self._bridge.audio_began(self._context, self._epoch)
+                    self._context = None
                 self._count(frame)
+            elif isinstance(frame, (InterruptionFrame, TTSStoppedFrame)):
+                self._context = None
             self._observe(frame)
             if isinstance(frame, (InterruptionFrame, TTSStoppedFrame)):
                 self._seconds = 0.0

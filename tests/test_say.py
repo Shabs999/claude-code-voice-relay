@@ -113,8 +113,15 @@ async def test_catchup_cap_order_and_no_repeat():
     assert frame.text.count("approve it") == 1
     assert frame.text.count(", project") == 9
     assert "result 9" not in frame.text
-    assert frame.text.endswith("and 3 more in the transcript.")
+    assert frame.text.endswith("and 3 more next time.")
     assert "Give ONE" not in frame.text
+    remaining = ["result 9", "result 10", "result 11"]
+    assert [i[3] for i in bridge._missed] == remaining
+    bridge._replayed_worker = None
+    await bridge.replay()
+    _, second = worker.frames
+    assert all(result in second.text for result in remaining)
+    assert "more" not in second.text
 
 
 async def test_pipecat_commits_server_speech_to_assistant_context():
@@ -134,3 +141,13 @@ async def test_pipecat_commits_server_speech_to_assistant_context():
         LLMAssistantPushAggregationFrame(),
     ])
     assert context.messages == [{"role": "assistant", "content": "Exact words."}]
+
+
+async def test_progress_beyond_the_cap_is_not_kept():
+    bridge = Bridge(interval=0)
+    bridge._worker = Worker()
+    for i in range(12):
+        bridge._remember("answer", f"project{i}", f"result {i}")
+    bridge._remember("progress", "p", "tool line")
+    await bridge.replay()
+    assert [i[3] for i in bridge._missed] == ["result 10", "result 11"]

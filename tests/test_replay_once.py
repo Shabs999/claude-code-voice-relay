@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from pipecat.clocks.system_clock import SystemClock
@@ -54,6 +54,7 @@ async def test_barge_in_replays_answer_once():
     assert (d.state, d.text, d.feed_id, d.replayed) == ("sent", text, feed_id, False)
     bridge.speech_requested(worker.frames[-1].delivery, "c1")
     assert d.state == "playing" and d.context_id == "c1"
+    bridge.audio_began("c1")
     bridge.speech_interrupted("c1")
     assert len(bridge._queue) == 1
     item = bridge._queue[0]
@@ -74,11 +75,13 @@ async def test_second_barge_in_drops_replay():
     bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     bridge.speech_requested(worker.frames[-1].delivery, "c1")
+    bridge.audio_began("c1")
     bridge.speech_interrupted("c1")
     worker.frames.clear()
     bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     bridge.speech_requested(worker.frames[-1].delivery, "c2")
+    bridge.audio_began("c2")
     bridge.speech_interrupted("c2")
     assert bridge._queue == []
     worker.frames.clear()
@@ -130,6 +133,7 @@ async def test_three_cut_contexts_keep_their_order():
     await spoken(bridge)
     for i, frame in enumerate((f for f in worker.frames if isinstance(f, TTSSpeakFrame)), 1):
         bridge.speech_requested(frame.delivery, f"c{i}")
+        bridge.audio_began(f"c{i}")
     for context in ("c1", "c2", "c3"):
         bridge.speech_interrupted(context)
     assert [item.text for item in bridge._queue] == answers
@@ -145,6 +149,7 @@ async def test_unrequested_item_stays_sent_through_a_cut():
     await spoken(bridge)
     first = next(f for f in worker.frames if isinstance(f, TTSSpeakFrame))
     bridge.speech_requested(first.delivery, "a")
+    bridge.audio_began("a")
     bridge.speech_interrupted("a")
     assert [item.text for item in bridge._queue] == ["A"]
     assert bridge._queue[0].replayed
@@ -180,11 +185,13 @@ async def test_replay_is_still_once():
     bridge, worker = await voiced("s")
     await bridge.deliver(Speech("answer", "A", feed_id=1))
     bridge.speech_requested(worker.frames.pop().delivery, "c")
+    bridge.audio_began("c")
     bridge.speech_interrupted("c")
     bridge.gate.on(Event.RESPONSE_ENDED)
     await spoken(bridge)
     assert texts(worker) == ["A"]
     bridge.speech_requested(worker.frames[-1].delivery, "c9")
+    bridge.audio_began("c9")
     bridge.speech_interrupted()
     assert bridge._queue == []
     await spoken(bridge)
@@ -294,6 +301,7 @@ async def test_interrupted_answer_replays_once_after_recovery_turn(monkeypatch):
     bridge.speech_requested(worker.frames[-1].delivery, "c1")
     bridge.gate.on(Event.TTS_REQUESTED, context_id="c1")  # Old bridge has no gate.
     send = playback(bridge)
+    bridge.audio_began("c1")
     await send(UserStartedSpeakingFrame(), InterruptionFrame())
     assert [item.text for item in bridge._queue] == ["done"]
     assert bridge.gate.state is State.OPERATOR
@@ -305,6 +313,7 @@ async def test_interrupted_answer_replays_once_after_recovery_turn(monkeypatch):
     await asyncio.wait_for(spoken(bridge), 0.5)
     assert texts(worker) == ["done", "done"]
     bridge.speech_requested(worker.frames[-1].delivery, "c2")
+    bridge.audio_began("c2")
     bridge.speech_interrupted("c2")
     assert bridge._queue == []
     bridge.detach(worker)
@@ -746,10 +755,12 @@ async def test_cut_replay_on_a_stale_page_is_dropped_not_restored():
     b, w = await sent_answer()
     old = b.gate.epoch
     b.speech_requested(w.frames[-1].delivery, "x")
+    b.audio_began("x")
     b.speech_interrupted()
     await spoken(b)
     b.speech_requested(w.frames[-1].delivery, "r")
     b.attach(Worker())
+    b.audio_began("r")
     b.speech_interrupted(epoch=old)
     assert not b._missed and not b._ledger and not b._queue
 
@@ -824,3 +835,88 @@ async def test_floor_uses_the_speed_of_the_page_that_spoke():
     assert missed(b) == [text]
     await b.drain_background()
     await spoken(b)
+
+
+async def test_cut_before_the_first_sample_keeps_the_replay():
+    b, w = await sent_answer()
+    b.speech_requested(w.frames[-1].delivery, "c1")
+    b.speech_interrupted("c1")
+    assert [i.replayed for i in b._queue] == [False]
+    assert b._queue[0].unheard_cuts == 1
+    assert b._queue[0].restore is not None
+    await spoken(b)
+    b.speech_requested(w.frames[-1].delivery, "c2")
+    b.audio_began("c2")
+    b.speech_interrupted("c2")
+    assert [i.replayed for i in b._queue] == [True]
+    await spoken(b)
+    b.speech_requested(w.frames[-1].delivery, "c3")
+    b.audio_began("c3")
+    b.speech_interrupted("c3")
+    assert b._queue == []
+
+
+async def test_three_unheard_cuts_then_the_fourth_counts():
+    b, w = await sent_answer()
+    for n in range(1, 6):
+        ctx = f"c{n}"
+        b.speech_requested(w.frames[-1].delivery, ctx)
+        b.speech_interrupted(ctx)
+        if n <= 3:
+            assert b._queue[0].unheard_cuts == n
+            assert not b._queue[0].replayed
+        elif n == 4:
+            assert b._queue[0].replayed
+        else:
+            assert b._queue == []
+        await spoken(b)
+
+
+async def test_unheard_cut_on_a_stale_page_restores_even_a_replay():
+    b, w = await sent_answer()
+    old = b.gate.epoch
+    b.speech_requested(w.frames[-1].delivery, "x")
+    b.speech_interrupted()
+    await spoken(b)
+    b.speech_requested(w.frames[-1].delivery, "r")
+    b.attach(Worker())
+    b.speech_interrupted(epoch=old)
+    assert missed(b) == ["A"]
+    assert not b._ledger and not b._queue
+
+
+async def test_real_pipeline_marks_began_before_the_stop():
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.tests.utils import run_test
+    from pipecat.transports.base_output import BaseOutputTransport
+    from pipecat.transports.base_transport import TransportParams
+
+    from voice_relay.processors import Synth, Tap
+
+    class Out(BaseOutputTransport):
+        start = BaseOutputTransport.set_transport_ready
+
+        async def write_audio_frame(self, frame):
+            return True
+
+    async def synthesize(text, context_id):
+        yield TTSAudioRawFrame(bytes(24000), 24000, 1, context_id=context_id)
+
+    b, w = await sent_answer()
+    d, = b._ledger.values()
+    ep = b.gate.epoch
+    events = Mock()
+    events.began = Mock(wraps=b.audio_began)
+    events.completed = Mock(wraps=b.speech_completed)
+    b.audio_began = events.began
+    b.speech_completed = events.completed
+    tts = watch_speech(OpenAITTSService(api_key="offline"), b, ep)
+    tts.run_tts = synthesize
+    out = Out(TransportParams(audio_out_enabled=True, audio_out_sample_rate=24000,
+                              audio_out_end_silence_secs=0))
+    await run_test(Pipeline([tts, Synth(b, ep), out, Tap(b, ep)]), frames_to_send=[w.frames[-1]])
+    assert d.context_id is not None
+    assert events.mock_calls == [
+        call.began(d.context_id, ep), call.completed(d.context_id, epoch=ep),
+    ]
+    assert missed(b) == [] and not b._ledger
