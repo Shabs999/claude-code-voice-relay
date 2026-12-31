@@ -255,4 +255,61 @@ async def test_resume_tool_briefs_pending_items_when_nothing_is_held(bridge):
     await bridge._resume_updates(params)
     params.result_callback.assert_awaited_with("nothing was held Say nothing.")
     await spoken(bridge)
-    assert texts(worker) == [first]
+    assert texts(worker) == [first, "nothing was held"]
+
+
+async def release_with_overflow(bridge, monkeypatch, old_indices):
+    worker = Worker()
+    bridge._worker = worker
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    bridge._catchup_seconds = 100
+    await bridge.hold(None)
+    for i in range(12):
+        at = now[0] - (500 if i in old_indices else 1)
+        bridge._remember("answer", f"p{i}", f"r{i:02d}", at=at, wall=100 + i)
+    await bridge.release()
+    await spoken(bridge)
+    return worker
+
+
+async def test_overflow_older_than_the_window_is_not_promised(bridge, monkeypatch):
+    worker = await release_with_overflow(bridge, monkeypatch, {10, 11})
+    first, = texts(worker)
+    assert first.endswith("and 2 older ones are in the transcript.")
+    assert "next time" not in first
+    assert [i[3] for i in bridge._missed] == []
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("nothing was held Say nothing.")
+
+
+async def test_overflow_inside_the_window_is_promised_and_comes_next_time(bridge, monkeypatch):
+    worker = await release_with_overflow(bridge, monkeypatch, set())
+    first, = texts(worker)
+    assert first.endswith("and 2 more next time.")
+    assert [i[3] for i in bridge._missed] == ["r10", "r11"]
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("catch-up coming Say nothing.")
+    await spoken(bridge)
+    _, second = texts(worker)
+    assert "r10" in second and "r11" in second and "more" not in second
+
+
+async def test_overflow_mixed_ages_say_both(bridge, monkeypatch):
+    worker = await release_with_overflow(bridge, monkeypatch, {11})
+    first, = texts(worker)
+    assert first.endswith("and 1 more next time; 1 older one is in the transcript.")
+    assert [i[3] for i in bridge._missed] == ["r10"]
+
+
+async def test_resume_with_nothing_pending_is_spoken(bridge):
+    worker = Worker()
+    bridge._worker = worker
+    params = SimpleNamespace(result_callback=AsyncMock())
+    await bridge._resume_updates(params)
+    params.result_callback.assert_awaited_once_with("nothing was held Say nothing.")
+    await spoken(bridge)
+    assert texts(worker) == ["nothing was held"]
+    assert bridge.gagged()

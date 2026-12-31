@@ -411,6 +411,7 @@ class Bridge:
                 message = "catch-up coming"
             else:
                 message = "nothing was held"
+                await self.say(message)
         self._gag = True
         await params.result_callback(message + " Say nothing.")
 
@@ -1451,8 +1452,19 @@ class Bridge:
         rest = deque(item for item, _ in pairs[10:])
         text = "While you were away: " + " ".join(line for _, line in spoken)
         if rest:
-            text += f" and {len(rest)} more next time."
-            self._remember_items(rest)
+            kept = rest
+            if self._hold_until is None:
+                cutoff = time.monotonic() - self._catchup_seconds
+                kept = deque(item for item in rest if item[0] >= cutoff)
+            old = len(rest) - len(kept)
+            tail = []
+            if kept:
+                self._remember_items(kept)
+                tail.append(f"{len(kept)} more next time")
+            if old:
+                noun = "one is" if old == 1 else "ones are"
+                tail.append(f"{old} older {noun} in the transcript")
+            text += " and " + "; ".join(tail) + "."
         return Speech("catchup", text, items=deque(item for item, _ in spoken))
 
     async def replay(self) -> None:
